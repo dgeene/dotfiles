@@ -5,20 +5,23 @@ Last reviewed: 2026-11-30
 
 ## Implementation progress
 
-The user authorized beginning implementation in stages. Stage 1 (milestones 1–2,
-plus basic read-only inspection) is implemented. The overall plan remains `ready`
-because archive lifecycle and imaging milestones are still outstanding; it is
-not marked fully implemented.
+The user authorized staged implementation, then requested the next stage and a
+handoff. **Stages 1 and 2 are implemented** (original milestones 1–3, with tests
+and docs). The overall plan remains `ready` because imaging and resume are still
+outstanding; it is not fully implemented.
 
 Current source and documentation:
 
 * [Command implementation](../../scripts/media/cdarchive), exposed through the
   [bin symlink](../../bin/cdarchive) and the unchanged installer.
-* [Operator/setup guide](../guides/cdarchive.md) and
-  [unit tests](../../tests/test_cdarchive.py).
+* [Archive lifecycle/fixity module](../../scripts/media/cdarchive_archive.py).
+* [Operator/setup guide](../guides/cdarchive.md),
+  [preparation tests](../../tests/test_cdarchive.py), and
+  [archive tests](../../tests/test_cdarchive_archives.py).
 * `doctor`, `drives`, `inspect`, XDG JSON configuration, bounded dependency
   probes, JSON output, validated optical-device selection and advisory destination
-  checks are available. No files/state are created and no imaging commands run.
+  checks remain available. `init`, `finalize`, `verify` (including recursive), and
+  `manifest-refresh` are now available. No imaging commands run.
 * Repository conventions: Python standard library, unittest, executable scripts
   in `scripts/media/`, relative command symlinks in `bin/`. No new dependency or
   bootstrap behavior was introduced.
@@ -26,9 +29,9 @@ Current source and documentation:
 Stage boundaries (implementation recommendation, following the original milestones):
 
 1. **Implemented:** CLI/configuration/dependencies/discovery and basic inspection.
-2. **Next:** archive lifecycle, schema v1 metadata, safe manifests and standalone
-   `verify`, with corrupt/missing/unexpected-file and malicious-path tests.
-3. **Pending:** validated ddrescue ISO acquisition and identity-checked resume.
+2. **Implemented:** archive lifecycle, schema v1 metadata, safe manifests,
+   standalone verification, and additions-only manifest refresh with audit history.
+3. **Next:** validated ddrescue ISO acquisition and identity-checked resume.
 4. **Pending:** validated Redumper raw acquisition and artifact/CUE validation.
 5. **Pending:** optional DiscImageCreator only if validated, complete operator
    workflow, and manual integration matrix.
@@ -39,18 +42,144 @@ configuration validation/precedence, output path checks, conservative media
 classification, and interruption handling. Actual `lsblk` discovery was exercised
 on Linux x86_64, Python 3.12.2, util-linux 2.39.3; no optical drive is visible.
 Hardware, imaging, second-drive resume and NAS behavior remain untested.
-The full repository unittest suite passes (118 tests), and `git diff --check`
-passes. An installer dry run includes the new command; existing Neovim and
+The stage 1 full repository unittest suite passed (118 tests). Its installer
+dry run includes the new command; existing Neovim and
 WirePlumber destination conflicts produce its expected exit 2 and were left
-untouched. Nothing was installed or committed.
+untouched. See below for the stage 2 outcome and handoff.
 
 Open implementation questions for later stages: which installed backend releases
 and drive combinations can be validated; how to establish ISO eligibility and
 resume identity reliably; and the final explicit acknowledgement interface for
-lossy CD ISO fallback. Stage 1 leaves media type and track/session layout unknown
+lossy CD ISO fallback. Inspection still leaves media type and track/session layout unknown
 and does not make these decisions implicitly. Redumper upstream currently uses a
 generic SCSI device on Linux; future imaging must map and validate that device
 separately from the optical block device reported here.
+
+### Stage 2 outcome and interfaces
+
+Implementation decisions made by the agent within the authorized stage:
+
+* `init --title ... --output ROOT [--category ...]` creates an exclusive unique
+  staging directory at `ROOT/CATEGORY/slug--12-hex-id/`, with `disc/`, `logs/`,
+  `scans/`, schema v1 metadata and README. Duplicate titles become separate
+  attempts. Finalization seals the same directory without directory renames.
+* `finalize ARCHIVE [--status needs_review|incomplete]` requires a nonempty disc
+  payload, updates lifecycle metadata and publishes SHA256SUMS last. It cannot
+  mark acquisition complete and returns 4 even after successfully saving hashes.
+  Interrupted writes retain payloads; an absent manifest means unsealed.
+* `verify ARCHIVE [--recursive]` needs no optical tools or local configuration.
+  Missing/changed files return 5; unsealed/incomplete/review status or additions
+  return 4; malformed schema/manifest returns 2; I/O failures return 1. Recursive
+  verification continues after errors and aggregates the highest exit code.
+  Acquisition and independent results are reported as recorded claims, not rerun.
+* `manifest-refresh ARCHIVE --reason TEXT` accepts additions only after old hashes
+  pass. It preserves the exact previous manifest and a UTC audit event containing
+  reason, added paths and old/new digests in `.cdarchive-history/UNIQUE-ID/`.
+  History is outside the hashed set, travels with the archive, and is not
+  authenticated. Failed publication may leave an unapplied event; compare digests.
+* Write commands support dry runs. Metadata separates `operator_supplied`, `media`,
+  `source_drive`, `backend`, and `verification` objects. Unknown observations stay
+  null. Creation time is not dump time. Consult `new_metadata()` and
+  `validate_metadata()` before extending the schema.
+* Module interfaces: `initialize`, `finalize`, `verify`, `refresh`,
+  `locked_archive`, descriptor-based file access, `inventory`, `hash_inventory`,
+  and `atomic_write`. There is **no backend completion API yet**: add a separate
+  evidence-checked path when implementing acquisition; public `finalize` must
+  retain its conservative behavior for manually supplied files.
+* Schema `complete` requires recorded acquisition evidence, backend name/version,
+  attempts, image format, zero read errors and complete recovery. These are only
+  consistency checks; a backend must establish the actual acquisition evidence.
+* No-follow POSIX file/directory access rejects symlinks and special files.
+  Hard-linked files and problematic checksum names are rejected. Hashing streams
+  in 1 MiB chunks, compares identity/timestamps and rescans the file set. Metadata
+  and manifest limits are 1 MiB and 16 MiB respectively.
+* Nonblocking directory advisory locks serialize cooperating operations without
+  lock files. They do not stop external applications writing. Mutation requires
+  hard links, atomic file rename and fsync; actual NAS behavior is unvalidated.
+  No new package dependencies, installer changes, or machine installation.
+
+Stage 2 results (2026-11-30): **53 CDArchive tests and all 146 repository tests
+passed** on Linux x86_64. GNU `sha256sum -c` compatibility and execution through
+an installed-style symlink were exercised. `git diff --check` passed. No packages
+were installed and no changes were committed.
+
+Validation commands:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_cdarchive*.py' -v
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+git diff --check
+```
+
+Tests use synthetic archives and temporary directories, including compatibility
+with GNU `sha256sum -c` when present. Coverage includes schema/metadata, duplicate
+titles/collisions, malicious manifests, symlinks/hard links/FIFOs, changing files,
+read-only copied archives, recursive failures, locks, interrupted finalization,
+failed refresh publication, refusal to rebaseline corruption, and audit retention.
+No optical hardware, imaging backend, media classification, or NAS was validated.
+
+### Remaining stages: implementation handoff
+
+**Stage 3 — ddrescue ISO acquisition and resume (next).**
+
+* Recheck upstream and installed GNU ddrescue syntax/mapfile semantics. Add an
+  adapter with structured arguments, version/capability checks and map fixtures.
+  A zero exit status must never substitute for complete recovery evidence.
+* Add `backup` for confirmed ordinary 2048-byte logical-sector data media with
+  explicit `--format iso`, bounded retries, and documented direct-I/O fallback.
+  Establish CD/DVD/track eligibility independently of filesystem signatures.
+  Suitable data-CD fallback requires explicit acknowledgement of its limitations;
+  ambiguous media fails for operator review. Never silently substitute ISO for raw.
+* Validate source, mounts, permissions and conservative free space. Lock the
+  physical drive across archive destinations, in addition to archive locks.
+  Preserve each pass's arguments, stdout/stderr and original image/map pair.
+  Cleanly stop child processes on interruption while retaining partial data/logs.
+* Add evidence-checked acquisition completion using the existing metadata and
+  manifest helpers. Record backend/version, actual UTC dump time, attempts,
+  read errors and recovery evidence. Complete means all expected sectors recovered
+  and validated, then checksum sealing; partial recovery stays incomplete.
+* `resume` must validate schema, original image/map paths and source identity
+  (capacity/layout/label and sampled readable data where practical). Explicitly
+  confirm uncertain identity or changed drives. Never merge different discs or
+  revisions. Preserve old manifests/audit when reopening sealed partial archives;
+  additions-only manifest refresh is intentionally not a resume mechanism.
+* Acceptance/tests: complete/incomplete maps, missing ranges, backend failures,
+  process interruption, mounted/ambiguous devices, insufficient space, drive locks,
+  changed-disc refusal, second-drive confirmation and no truncation. Manual DVD
+  imaging and interrupted-resume tests still required.
+
+**Stage 4 — Redumper raw acquisition.**
+
+* Validate a supported upstream release's flags and real output fixtures; record
+  versions and drive restrictions. Map the optical block device to its Linux
+  generic SCSI device and validate the relationship and access permissions.
+* Preserve all backend outputs unchanged. Validate nonempty artifacts, multiple
+  tracks, CUE references and error reports. Unsafe CUE paths must fail without
+  reading outside the archive. Unrecognized output/unexplained errors remain
+  `needs_review`, including after process exit 0.
+* Reuse lifecycle/locks/logging from stage 3; provide raw selection without ISO
+  fallback. Raw resume stays disabled unless documented and tested; otherwise
+  start a separate attempt and retain all prior results.
+* Acceptance/tests: single/mixed-mode fixtures, missing tracks, malicious CUEs,
+  failed/incomplete output, and preserved supporting files. Manual healthy CD,
+  mixed-mode CD, marginal disc and supported-drive checks still required.
+
+**Stage 5 — optional adapter and operator integration.**
+
+* Add DiscImageCreator only after validating executable spelling, syntax, outputs
+  and drive requirements; otherwise explicitly leave it future work.
+* Complete the operator guide: physical inspection, metadata/scans, backend
+  selection, partial recovery, independent second-dump/reference comparisons,
+  derived working copies, NAS-copy verification and periodic checks. Do not
+  execute old software or upload archives automatically.
+* Run the repository suite and section 11's manual matrix. Record exact tested
+  platforms/backend versions and mark unavailable hardware cases untested.
+  Validate actual NAS locking/durability and verification after copying; mocks
+  do not establish hardware or network-filesystem compatibility.
+
+This order follows the numbered milestones: ddrescue next, then Redumper as the
+first raw backend. These items describe remaining work, not completed features.
+Continue within the user's authorization when assigned the next stage.
 
 ## 1. Mission
 

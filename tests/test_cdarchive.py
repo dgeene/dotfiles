@@ -272,7 +272,7 @@ class PreparationTests(unittest.TestCase):
                 KeyboardInterrupt())):
             code, _, error = self.invoke('drives')
         self.assertEqual(code, 130)
-        self.assertIn('no archive was created', error)
+        self.assertIn('staging files are retained', error)
 
     def test_help_version_and_future_commands(self):
         for args, code in ((['--help'], 0), (['--version'], 0), (['backup'], 2),

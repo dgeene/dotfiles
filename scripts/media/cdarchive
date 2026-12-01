@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only preparation for optical media preservation (Linux, Python 3.10+)."""
+"""Optical media preparation and archive fixity (Python 3.10+; discovery: Linux)."""
 
 import argparse
 from dataclasses import dataclass
@@ -14,15 +14,13 @@ import stat
 import subprocess
 import sys
 
+# Resolve the installed command's symlink before importing its sibling module.
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cdarchive_archive import ArchiveError, finalize, initialize, refresh, verify
 
-VERSION = '0.1.0'
+VERSION = '0.2.0'
 LOG = logging.getLogger('cdarchive')
-
-
-class ArchiveError(Exception):
-    def __init__(self, message, code=1):
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass(frozen=True)
@@ -261,7 +259,7 @@ def doctor(args, config_path, timeout):
             code = max(code, 3 if report['status'] == 'missing' else 1)
     result = {'version': VERSION, 'system': platform.system(), 'architecture': platform.machine(),
               'config': str(config_path), 'dependencies': reports, 'drives': [], 'warnings': [],
-              'note': 'Preparation only. Imaging, resume and archive verification are not implemented.'}
+              'note': 'Imaging and resume are not implemented. Archive fixity checks are available.'}
     if args.backend:
         result['selected_backend'] = args.backend
     try:
@@ -298,11 +296,11 @@ def doctor(args, config_path, timeout):
 def parser():
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument('--config', help='JSON config (default: $XDG_CONFIG_HOME/cdarchive/config.json)')
-    common.add_argument('--dry-run', action='store_true', help='read-only probes; no files are written')
+    common.add_argument('--dry-run', action='store_true', help='validate/preview without writing files')
     common.add_argument('--verbose', action='store_true', help='show probe commands on stderr')
     common.add_argument('--non-interactive', action='store_true', help='never prompt (already the default)')
     result = argparse.ArgumentParser(description=__doc__, parents=[common],
-                                     epilog='Stage 1: preparation only; backup, resume and verify are not yet available.')
+                                     epilog='Stage 2: archive lifecycle and fixity; backup and resume are not yet available.')
     result.add_argument('--version', action='version', version=f'cdarchive {VERSION}')
     commands = result.add_subparsers(dest='command', required=True)
     for name, help_text in (('doctor', 'diagnose dependencies and permissions'),
@@ -316,6 +314,26 @@ def parser():
             command.add_argument('--backend', choices=('redumper', 'ddrescue'),
                                  help='require this executable for diagnostics (imaging not yet available)')
             command.add_argument('--output', help='check destination directory without creating it')
+    init = commands.add_parser('init', parents=[common], help='create a unique staging archive')
+    init.add_argument('--title', required=True)
+    init.add_argument('--category', default='uncategorized', help='lowercase kebab-case category')
+    init.add_argument('--output', help='archive root (or configured output)')
+    for option in ('publisher', 'date', 'part-number', 'revision', 'condition', 'notes'):
+        init.add_argument('--' + option)
+    init.add_argument('--disc-number', type=int)
+    init.add_argument('--json', action='store_true')
+    for name, description in (('finalize', 'seal existing payloads without certifying acquisition'),
+                               ('verify', 'check saved hashes; no optical tools needed'),
+                               ('manifest-refresh', 'accept additions only, preserving the old manifest')):
+        command = commands.add_parser(name, parents=[common], help=description)
+        command.add_argument('archive', type=Path)
+        command.add_argument('--json', action='store_true')
+        if name == 'finalize':
+            command.add_argument('--status', choices=('needs_review', 'incomplete'), default='needs_review')
+        elif name == 'verify':
+            command.add_argument('--recursive', action='store_true')
+        else:
+            command.add_argument('--reason', required=True, help='audit reason for intentional additions')
     return result
 
 
@@ -359,18 +377,29 @@ def main(argv=None):
     try:
         if sys.version_info < (3, 10):
             raise ArchiveError('Python 3.10+ is required.', 3)
-        config, config_path = load_config(getattr(args, 'config', None))
+        # Saved archives must remain verifiable independently of local drive configuration.
+        config, config_path = ({}, None) if args.command in ('verify', 'finalize', 'manifest-refresh') else \
+            load_config(getattr(args, 'config', None))
         for key in ('device', 'output', 'backend'):
             if hasattr(args, key) and getattr(args, key) is None:
                 setattr(args, key, config.get(key))
         timeout = config.get('probe_timeout', 10)
         code = 0
+        dry_run = getattr(args, 'dry_run', False)
         if args.command == 'doctor':
             report, code = doctor(args, config_path, timeout)
         elif args.command == 'drives':
             report = {'drives': discover_drives(timeout)}
-        else:
+        elif args.command == 'inspect':
             report = inspect_drive(select_drive(discover_drives(timeout), args.device), timeout)
+        elif args.command == 'init':
+            report, code = initialize(args, dry_run)
+        elif args.command == 'finalize':
+            report, code = finalize(args.archive, args.status, dry_run)
+        elif args.command == 'verify':
+            report, code = verify(args.archive, args.recursive)
+        else:
+            report, code = refresh(args.archive, args.reason, dry_run)
         emit(report, args.json)
         return code
     except ArchiveError as error:
@@ -380,7 +409,7 @@ def main(argv=None):
         print(f'ERROR: {error}', file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print('Interrupted; no archive was created.', file=sys.stderr)
+        print('Interrupted; any staging files are retained. Verify before continuing.', file=sys.stderr)
         return 130
 
 

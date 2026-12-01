@@ -1,8 +1,9 @@
-## Optical media preparation
+## Optical media archives
 
-`cdarchive` provides Linux optical-drive discovery, dependency diagnostics, and
-read-only inspection. It requires Python 3.10+ and util-linux; imaging, resume,
-and archive verification are not implemented yet. See the
+`cdarchive` provides Linux optical-drive discovery, dependency diagnostics,
+read-only inspection, archive initialization/sealing, and standalone verification.
+It requires Python 3.10+; discovery also requires util-linux. Imaging and resume
+are not implemented yet. See the
 [CDArchive guide](../../docs/guides/cdarchive.md) for setup, commands, configuration,
 and the current limitations.
 
