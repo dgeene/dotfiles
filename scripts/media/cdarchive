@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""Read-only preparation for optical media preservation (Linux, Python 3.10+)."""
+
+import argparse
+from dataclasses import dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+
+VERSION = '0.1.0'
+LOG = logging.getLogger('cdarchive')
+
+
+class ArchiveError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Dependency:
+    name: str
+    purpose: str
+    required_modes: tuple
+    version_probe: tuple
+    identity: str
+    guidance: str
+
+
+DEPENDENCIES = {
+    item.name: item for item in (
+        Dependency('lsblk', 'optical drive discovery', ('doctor', 'drives', 'inspect'),
+                   ('--version',), r'lsblk.*util-linux', 'Install util-linux.'),
+        Dependency('udevadm', 'optional device identity details', (),
+                   ('--version',), r'^\d+', 'Install udev if identity details are needed.'),
+        Dependency('blkid', 'optional filesystem signature probe', (),
+                   ('--version',), r'blkid.*util-linux', 'Install util-linux.'),
+        Dependency('ddrescue', 'future logical ISO acquisition', ('ddrescue',),
+                   ('--version',), r'GNU ddrescue',
+                   'Install GNU ddrescue (Ubuntu: sudo apt install gddrescue), not dd_rescue.'),
+        Dependency('redumper', 'future raw CD acquisition', ('redumper',),
+                   ('--version',), r'redumper',
+                   'Use an upstream release/build: https://github.com/superg/redumper'),
+        Dependency('eject', 'optional disc ejection (not invoked)', (),
+                   ('--version',), r'eject', 'Install eject only if needed.'),
+    )
+}
+
+
+def run_probe(argv, timeout):
+    """Run only bounded, read-only probes, with no shell or interactive input."""
+    LOG.debug('Probe: %r', argv)
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, errors='replace', timeout=timeout,
+                              env={**os.environ, 'LC_ALL': 'C'})
+    except subprocess.TimeoutExpired as error:
+        raise ArchiveError(f'{Path(argv[0]).name}: probe timed out after {timeout}s') from error
+    except OSError as error:
+        raise ArchiveError(f'{Path(argv[0]).name}: cannot execute: {error}') from error
+
+
+def dependency_report(dependency, timeout):
+    executable = shutil.which(dependency.name)
+    report = {'name': dependency.name, 'purpose': dependency.purpose,
+              'path': executable, 'status': 'missing', 'version': None,
+              'detail': dependency.guidance}
+    if not executable:
+        return report
+    try:
+        result = run_probe([executable, *dependency.version_probe], timeout)
+        banner = (result.stdout + '\n' + result.stderr).strip()
+        if result.returncode or not banner:
+            raise ArchiveError(f'version probe failed (exit {result.returncode})')
+        report['version'] = banner.splitlines()[0][:300]
+        if not re.search(dependency.identity, banner, re.IGNORECASE):
+            report.update(status='unsupported', detail='Unrecognized version/implementation; '
+                          + dependency.guidance)
+            return report
+        if dependency.name == 'lsblk':
+            capabilities = run_probe([executable, '--help'], timeout)
+            if capabilities.returncode:
+                raise ArchiveError('lsblk capability probe failed')
+            if any(token not in capabilities.stdout for token in ('--json', '--bytes', '--paths',
+                                                                   'MOUNTPOINTS')):
+                report.update(status='unsupported', detail='Requires lsblk with JSON, byte sizes, '
+                              'absolute paths and MOUNTPOINTS; update util-linux.')
+                return report
+        report.update(status='installed', detail='Version probe passed.')
+        if dependency.name in ('redumper', 'ddrescue'):
+            report['detail'] = 'Executable responds; imaging adapter/version and drive support '
+            report['detail'] += 'are not validated in this stage.'
+    except ArchiveError as error:
+        report.update(status='unusable', detail=str(error))
+    return report
+
+
+def load_config(explicit=None):
+    root = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config')
+    path = Path(explicit).expanduser() if explicit else root / 'cdarchive/config.json'
+    if not explicit and not os.path.lexists(path):
+        return {}, path
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ArchiveError(f'Cannot read configuration {path}: {error}', 2) from error
+    if not isinstance(data, dict):
+        raise ArchiveError('Configuration must be a JSON object.', 2)
+    unknown = set(data) - {'device', 'output', 'backend', 'probe_timeout'}
+    if unknown:
+        raise ArchiveError(f'Unknown configuration keys: {", ".join(sorted(unknown))}', 2)
+    for key in ('device', 'output', 'backend'):
+        if key in data and (not isinstance(data[key], str) or not data[key].strip()
+                            or '\x00' in data[key]):
+            raise ArchiveError(f'Configuration {key} must be a nonempty string.', 2)
+    if 'backend' in data and data['backend'] not in ('redumper', 'ddrescue'):
+        raise ArchiveError('Configuration backend must be redumper or ddrescue.', 2)
+    timeout = data.get('probe_timeout', 10)
+    if type(timeout) is not int or not 1 <= timeout <= 60:
+        raise ArchiveError('Configuration probe_timeout must be an integer from 1 to 60.', 2)
+    return data, path
+
+
+def discover_drives(timeout):
+    if platform.system() != 'Linux':
+        raise ArchiveError('Optical drive discovery currently supports Linux only.')
+    executable = shutil.which('lsblk')
+    if not executable:
+        raise ArchiveError('lsblk is required. Install util-linux.', 3)
+    result = run_probe([executable, '--json', '--bytes', '--paths', '--output',
+                        'NAME,TYPE,MODEL,REV,SIZE,RO,MOUNTPOINTS'], timeout)
+    if result.returncode:
+        raise ArchiveError('lsblk discovery failed; JSON and MOUNTPOINTS support are required: '
+                           + result.stderr.strip())
+    try:
+        nodes = json.loads(result.stdout)['blockdevices']
+        drives = {}
+
+        def visit(items):
+            if not isinstance(items, list):
+                raise ValueError('blockdevices/children must be arrays')
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError('device entry must be an object')
+                if item.get('type') == 'rom':
+                    name = item['name']
+                    if not isinstance(name, str) or not Path(name).is_absolute():
+                        raise ValueError('optical device path must be absolute')
+                    mounts = item['mountpoints']
+                    if not isinstance(mounts, list) or any(
+                            value is not None and not isinstance(value, str) for value in mounts):
+                        raise ValueError('invalid mountpoints')
+                    size = item.get('size')
+                    if size is not None and (type(size) is not int or size < 0):
+                        raise ValueError('invalid size')
+                    ro = item.get('ro')
+                    if ro is not None and type(ro) is not bool and not (
+                            type(ro) is int and ro in (0, 1)):
+                        raise ValueError('invalid read-only state')
+                    drives[name] = {'device': name, 'model': item.get('model'),
+                                    'firmware': item.get('rev'), 'size_bytes': size,
+                                    'read_only': None if ro is None else bool(ro),
+                                    'mountpoints': [value for value in mounts if value]}
+                visit(item.get('children', []))
+        visit(nodes)
+        return sorted(drives.values(), key=lambda drive: drive['device'])
+    except (ValueError, KeyError, TypeError) as error:
+        raise ArchiveError(f'Invalid lsblk JSON: {error}') from error
+
+
+def select_drive(drives, requested):
+    if not requested:
+        if not drives:
+            raise ArchiveError('No optical drives found. Attach a drive and check device visibility.')
+        if len(drives) != 1:
+            raise ArchiveError('Multiple optical drives found; select one with --device.', 2)
+        requested = drives[0]['device']
+    try:
+        path = Path(requested).expanduser().resolve(strict=True)
+        if not stat.S_ISBLK(path.stat().st_mode):
+            raise ArchiveError(f'Not an optical block device: {path}', 2)
+        for drive in drives:
+            if Path(drive['device']).resolve(strict=True) == path:
+                return {**drive, 'device': str(path)}
+    except (OSError, RuntimeError, ValueError) as error:
+        raise ArchiveError(f'Cannot resolve device {requested}: {error}', 2) from error
+    raise ArchiveError(f'Device is not identified by lsblk as TYPE rom: {path}', 2)
+
+
+def access_report(drive):
+    # Advisory only: future acquisition must open and validate its own device.
+    return {**drive, 'read_access': os.access(drive['device'], os.R_OK),
+            'write_access': os.access(drive['device'], os.W_OK)}
+
+
+def output_report(value):
+    """Check an existing directory/ancestor without creating anything."""
+    path = Path(value).expanduser().absolute()
+    if '..' in path.parts:
+        raise ArchiveError('Output path must not contain parent traversal (..).', 2)
+    for component in (path, *path.parents):
+        if component.is_symlink():
+            raise ArchiveError(f'Output path contains a symlink: {component}', 2)
+        if component.exists() and not component.is_dir():
+            raise ArchiveError(f'Output must be a directory, not a file or device: {component}', 2)
+    ancestor = path
+    while not ancestor.exists():
+        ancestor = ancestor.parent
+    return {'path': str(path), 'checked_ancestor': str(ancestor),
+            'writable': os.access(ancestor, os.W_OK | os.X_OK),
+            'free_bytes': shutil.disk_usage(ancestor).free,
+            'note': 'Advisory permissions/free space only; no write performed. '
+                    'Required imaging space is not yet estimated.'}
+
+
+def inspect_drive(drive, timeout):
+    report = {**access_report(drive), 'media_type': None, 'volume_label': None,
+              'filesystem_type': None, 'track_layout': None, 'sessions': None,
+              'warnings': ['Filesystem signatures do not establish CD/DVD type, track mode '
+                           'or session count. ISO suitability is unknown.']}
+    if not report['read_access']:
+        raise ArchiveError('Device is not readable. Check optical-device group membership '
+                           'and local udev rules; do not make the device world-writable.')
+    executable = shutil.which('blkid')
+    if executable:
+        try:
+            result = run_probe([executable, '--probe', '--output', 'export',
+                                '--match-tag', 'LABEL', '--match-tag', 'TYPE',
+                                drive['device']], timeout)
+            if result.returncode == 0:
+                tags = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+                report['volume_label'] = tags.get('LABEL')
+                report['filesystem_type'] = tags.get('TYPE')
+            else:
+                report['warnings'].append(f'blkid returned {result.returncode}; filesystem '
+                                          'signature unavailable or ambiguous. No media classification made.')
+        except ArchiveError as error:
+            report['warnings'].append(str(error))
+    else:
+        report['warnings'].append('Optional blkid missing; filesystem signature not probed.')
+    if drive['mountpoints']:
+        report['warnings'].append('Mounted filesystem detected. Unmount manually before raw imaging.')
+    return report
+
+
+def doctor(args, config_path, timeout):
+    reports = [dependency_report(item, timeout) for item in DEPENDENCIES.values()]
+    code = 0
+    for report in reports:
+        modes = DEPENDENCIES[report['name']].required_modes
+        report['required'] = 'doctor' in modes or args.backend in modes
+        if report['required'] and report['status'] != 'installed':
+            code = max(code, 3 if report['status'] == 'missing' else 1)
+    result = {'version': VERSION, 'system': platform.system(), 'architecture': platform.machine(),
+              'config': str(config_path), 'dependencies': reports, 'drives': [], 'warnings': [],
+              'note': 'Preparation only. Imaging, resume and archive verification are not implemented.'}
+    if args.backend:
+        result['selected_backend'] = args.backend
+    try:
+        drives = discover_drives(timeout)
+        # Doctor lists all drives without silently selecting one for acquisition.
+        if args.device:
+            drives = [select_drive(drives, args.device)]
+        result['drives'] = [access_report(select_drive([drive], drive['device'])) for drive in drives]
+        if not drives:
+            result['warnings'].append('No optical drives found; hardware readiness cannot be checked.')
+        for drive in result['drives']:
+            if not drive['read_access']:
+                code = max(code, 1)
+                result['warnings'].append('Device not readable; check optical-device group membership '
+                                          'and local udev rules. Never use world-writable permissions.')
+            if drive['mountpoints']:
+                result['warnings'].append('Mounted media: unmount manually before raw imaging.')
+    except ArchiveError as error:
+        result['warnings'].append(str(error))
+        code = max(code, error.code)
+    if args.output:
+        try:
+            result['output'] = output_report(args.output)
+            if not result['output']['writable']:
+                code = max(code, 1)
+        except ArchiveError as error:
+            result['warnings'].append(str(error))
+            code = max(code, error.code)
+    else:
+        result['warnings'].append('Output directory not checked; supply --output to check a destination.')
+    return result, code
+
+
+def parser():
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument('--config', help='JSON config (default: $XDG_CONFIG_HOME/cdarchive/config.json)')
+    common.add_argument('--dry-run', action='store_true', help='read-only probes; no files are written')
+    common.add_argument('--verbose', action='store_true', help='show probe commands on stderr')
+    common.add_argument('--non-interactive', action='store_true', help='never prompt (already the default)')
+    result = argparse.ArgumentParser(description=__doc__, parents=[common],
+                                     epilog='Stage 1: preparation only; backup, resume and verify are not yet available.')
+    result.add_argument('--version', action='version', version=f'cdarchive {VERSION}')
+    commands = result.add_subparsers(dest='command', required=True)
+    for name, help_text in (('doctor', 'diagnose dependencies and permissions'),
+                            ('drives', 'list optical devices only'),
+                            ('inspect', 'inspect a selected optical device without imaging')):
+        command = commands.add_parser(name, help=help_text, parents=[common])
+        command.add_argument('--json', action='store_true', help='machine-readable JSON report')
+        if name in ('doctor', 'inspect'):
+            command.add_argument('--device', help='optical block device; symlinks are resolved and checked')
+        if name == 'doctor':
+            command.add_argument('--backend', choices=('redumper', 'ddrescue'),
+                                 help='require this executable for diagnostics (imaging not yet available)')
+            command.add_argument('--output', help='check destination directory without creating it')
+    return result
+
+
+def emit(value, as_json):
+    if as_json:
+        print(json.dumps(value, indent=2, ensure_ascii=True))
+        return
+
+    def safe(item):
+        # Escape media/tool strings so terminal controls cannot alter the report.
+        return json.dumps(item, ensure_ascii=True)
+
+    if 'dependencies' in value:
+        print(f'cdarchive {VERSION} — {value["system"]} / {value["architecture"]}')
+        print(f'Configuration: {safe(value["config"])}')
+        for report in value['dependencies']:
+            requirement = 'required' if report['required'] else 'optional'
+            print(f'{report["name"]}: {report["status"]} ({requirement}) '
+                  f'{safe(report["version"])} — {safe(report["detail"])}')
+        print(value['note'])
+    if 'drives' in value:
+        if not value['drives']:
+            print('No optical drives found.')
+        for drive in value['drives']:
+            print(f'Drive {safe(drive["device"])}: model={safe(drive["model"])} '
+                  f'firmware={safe(drive["firmware"])} size={drive["size_bytes"]} bytes '
+                  f'mountpoints={safe(drive["mountpoints"])}')
+            if 'read_access' in drive:
+                print(f'  Access (advisory): read={drive["read_access"]}, write={drive["write_access"]}')
+    for key, item in value.items():
+        if key not in ('dependencies', 'drives', 'version', 'system', 'architecture', 'config', 'note', 'warnings'):
+            print(f'{key}: {safe(item)}')
+    for warning in value.get('warnings', []):
+        print(f'WARNING: {safe(warning)}')
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if getattr(args, 'verbose', False) else logging.WARNING,
+                        format='%(levelname)s: %(message)s')
+    try:
+        if sys.version_info < (3, 10):
+            raise ArchiveError('Python 3.10+ is required.', 3)
+        config, config_path = load_config(getattr(args, 'config', None))
+        for key in ('device', 'output', 'backend'):
+            if hasattr(args, key) and getattr(args, key) is None:
+                setattr(args, key, config.get(key))
+        timeout = config.get('probe_timeout', 10)
+        code = 0
+        if args.command == 'doctor':
+            report, code = doctor(args, config_path, timeout)
+        elif args.command == 'drives':
+            report = {'drives': discover_drives(timeout)}
+        else:
+            report = inspect_drive(select_drive(discover_drives(timeout), args.device), timeout)
+        emit(report, args.json)
+        return code
+    except ArchiveError as error:
+        print(f'ERROR: {error}', file=sys.stderr)
+        return error.code
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f'ERROR: {error}', file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print('Interrupted; no archive was created.', file=sys.stderr)
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())

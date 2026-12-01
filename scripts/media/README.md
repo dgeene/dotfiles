@@ -1,3 +1,11 @@
+## Optical media preparation
+
+`cdarchive` provides Linux optical-drive discovery, dependency diagnostics, and
+read-only inspection. It requires Python 3.10+ and util-linux; imaging, resume,
+and archive verification are not implemented yet. See the
+[CDArchive guide](../../docs/guides/cdarchive.md) for setup, commands, configuration,
+and the current limitations.
+
 ## PNG to JPEG
 
 `png-to-jpeg` converts PNG images in the current directory **and subdirectories**

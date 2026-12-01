@@ -1,5 +1,7 @@
 # Guides
 
+* [CDArchive optical media preparation](cdarchive.md): Linux drive discovery,
+  dependency diagnostics, and read-only inspection; imaging is planned for later stages.
 * [Fine-tuning source models](fine-tuning-source-models.md): a course-style guide
   to choosing a model, preparing custom data, training and evaluating adapters,
   and producing quantized GGUF models. Includes a complete local QLoRA lab and
