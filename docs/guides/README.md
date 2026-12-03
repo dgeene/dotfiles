@@ -1,7 +1,7 @@
 # Guides
 
 * [CDArchive optical media archives](cdarchive.md): Linux drive discovery,
-  diagnostics, archive lifecycle, and standalone verification; imaging is planned for later stages.
+  diagnostics, ISO acquisition/resume, archive lifecycle, and standalone verification.
 * [Fine-tuning source models](fine-tuning-source-models.md): a course-style guide
   to choosing a model, preparing custom data, training and evaluating adapters,
   and producing quantized GGUF models. Includes a complete local QLoRA lab and

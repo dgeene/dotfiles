@@ -2,8 +2,8 @@
 
 `cdarchive` provides Linux optical-drive discovery, dependency diagnostics,
 read-only inspection, archive initialization/sealing, and standalone verification.
-It requires Python 3.10+; discovery also requires util-linux. Imaging and resume
-are not implemented yet. See the
+Logical ISO acquisition/resume requires GNU ddrescue 1.27–1.30; raw imaging remains
+planned. Python 3.10+ is required; discovery also needs util-linux. See the
 [CDArchive guide](../../docs/guides/cdarchive.md) for setup, commands, configuration,
 and the current limitations.
 

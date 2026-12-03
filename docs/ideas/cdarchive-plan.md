@@ -1,27 +1,30 @@
 # CDArchive — Optical Media Preservation Utility
 
 Status: ready
-Last reviewed: 2026-11-30
+Last reviewed: 2026-12-02
 
 ## Implementation progress
 
 The user authorized staged implementation, then requested the next stage and a
-handoff. **Stages 1 and 2 are implemented** (original milestones 1–3, with tests
-and docs). The overall plan remains `ready` because imaging and resume are still
-outstanding; it is not fully implemented.
+handoff, then explicitly assigned stage 3. **Stages 1–3 are implemented**
+(original milestones 1–4, with tests and docs). The overall plan remains `ready`
+because raw acquisition and the manual integration matrix are still outstanding.
 
 Current source and documentation:
 
 * [Command implementation](../../scripts/media/cdarchive), exposed through the
   [bin symlink](../../bin/cdarchive) and the unchanged installer.
 * [Archive lifecycle/fixity module](../../scripts/media/cdarchive_archive.py).
+* [ISO acquisition/resume module](../../scripts/media/cdarchive_iso.py) and
+  [ISO tests](../../tests/test_cdarchive_iso.py).
 * [Operator/setup guide](../guides/cdarchive.md),
   [preparation tests](../../tests/test_cdarchive.py), and
   [archive tests](../../tests/test_cdarchive_archives.py).
 * `doctor`, `drives`, `inspect`, XDG JSON configuration, bounded dependency
   probes, JSON output, validated optical-device selection and advisory destination
   checks remain available. `init`, `finalize`, `verify` (including recursive), and
-  `manifest-refresh` are now available. No imaging commands run.
+  `manifest-refresh` remain available. `backup` and `resume` now run GNU ddrescue
+  for explicitly selected, validated logical ISO acquisition. Raw imaging is pending.
 * Repository conventions: Python standard library, unittest, executable scripts
   in `scripts/media/`, relative command symlinks in `bin/`. No new dependency or
   bootstrap behavior was introduced.
@@ -31,8 +34,9 @@ Stage boundaries (implementation recommendation, following the original mileston
 1. **Implemented:** CLI/configuration/dependencies/discovery and basic inspection.
 2. **Implemented:** archive lifecycle, schema v1 metadata, safe manifests,
    standalone verification, and additions-only manifest refresh with audit history.
-3. **Next:** validated ddrescue ISO acquisition and identity-checked resume.
-4. **Pending:** validated Redumper raw acquisition and artifact/CUE validation.
+3. **Implemented:** ddrescue ISO acquisition and identity-checked resume;
+   synthetic/real-backend tests pass, optical hardware remains untested.
+4. **Next:** validated Redumper raw acquisition and artifact/CUE validation.
 5. **Pending:** optional DiscImageCreator only if validated, complete operator
    workflow, and manual integration matrix.
 
@@ -41,17 +45,18 @@ dependency failures/timeouts, selection ambiguity, device/symlink rejection,
 configuration validation/precedence, output path checks, conservative media
 classification, and interruption handling. Actual `lsblk` discovery was exercised
 on Linux x86_64, Python 3.12.2, util-linux 2.39.3; no optical drive is visible.
-Hardware, imaging, second-drive resume and NAS behavior remain untested.
+Optical hardware, real second-drive resume and NAS behavior remain untested.
 The stage 1 full repository unittest suite passed (118 tests). Its installer
 dry run includes the new command; existing Neovim and
 WirePlumber destination conflicts produce its expected exit 2 and were left
 untouched. See below for the stage 2 outcome and handoff.
 
-Open implementation questions for later stages: which installed backend releases
-and drive combinations can be validated; how to establish ISO eligibility and
-resume identity reliably; and the final explicit acknowledgement interface for
-lossy CD ISO fallback. Inspection still leaves media type and track/session layout unknown
-and does not make these decisions implicitly. Redumper upstream currently uses a
+Open implementation questions for later stages: which raw backend releases and
+drive combinations can be validated, and how far the restricted ISO media/drive
+support can safely expand after hardware testing. Stage 3 defines ISO eligibility,
+resume confirmation and CD limitation acknowledgement as described below.
+The basic `inspect` command still leaves media type/layout unknown; acquisition
+uses stricter MMC probes. Redumper upstream currently uses a
 generic SCSI device on Linux; future imaging must map and validate that device
 separately from the optical block device reported here.
 
@@ -83,9 +88,9 @@ Implementation decisions made by the agent within the authorized stage:
   `validate_metadata()` before extending the schema.
 * Module interfaces: `initialize`, `finalize`, `verify`, `refresh`,
   `locked_archive`, descriptor-based file access, `inventory`, `hash_inventory`,
-  and `atomic_write`. There is **no backend completion API yet**: add a separate
-  evidence-checked path when implementing acquisition; public `finalize` must
-  retain its conservative behavior for manually supplied files.
+  and `atomic_write`. At stage 2 there was no backend completion API; stage 3 adds
+  the separate ISO `seal_result` path. Public `finalize` retains its conservative
+  behavior for manually supplied files.
 * Schema `complete` requires recorded acquisition evidence, backend name/version,
   attempts, image format, zero read errors and complete recovery. These are only
   consistency checks; a backend must establish the actual acquisition evidence.
@@ -118,37 +123,84 @@ read-only copied archives, recursive failures, locks, interrupted finalization,
 failed refresh publication, refusal to rebaseline corruption, and audit retention.
 No optical hardware, imaging backend, media classification, or NAS was validated.
 
+### Stage 3 implementation outcome (2026-12-02)
+
+Completion audit: stage 3 code and automated validation are complete within the
+documented restricted ISO scope. **All 176 repository tests passed**, including
+83 CDArchive tests (30 new ISO-stage tests) and the real GNU ddrescue 1.30
+synthetic-file acquisition/resume test. `git diff --check`, new-file syntax and
+whitespace checks, CLI help, and version checks passed. Real optical media,
+second-drive and NAS acceptance remain open; this is not full hardware validation.
+No package was installed, no real disc was imaged, and no changes were committed.
+
+* CLI version 0.3.0 adds `backup --format iso --media data-dvd|mode1-cd` and
+  `resume ARCHIVE --device ... --confirm-disc-identity`. Both use GNU ddrescue;
+  raw selection is explicitly rejected. CD fallback additionally requires
+  `--acknowledge-iso-limitations`; uncertain/contradictory media is refused.
+* `cdarchive_iso.py` uses Linux SG_IO read-only commands with a native ctypes
+  `sg_io_hdr_t` layout, verified against system C headers on this Linux host.
+  GET CONFIGURATION, READ CAPACITY(10), READ DISC INFORMATION and BLKSSZGET
+  establish profile, finalized single session/track, capacity and 2048-byte sectors.
+  CD additionally requires matching TOC/start/lead-out and Mode 1-specific READ CD.
+  No filesystem signature substitutes for layout evidence.
+* Supported profile whitelist: DVD 0x10/0x11/0x14/0x1b/0x2b; CD 0x08/0x09/0x0a
+  under the stricter checks. This intentionally excludes many unusual/open or
+  random-writable layouts. Do not widen eligibility without fixtures and hardware
+  evidence. Read-only MMC failure has no force bypass.
+* The adapter version-gates GNU ddrescue 1.27–1.30 and checks required flags.
+  Two passes use fixed `disc/disc.iso` / `logs/disc.map`, no-scrape then recovery,
+  2048-byte sectors, bounded retries 0–10, capacity limit and input-size checking.
+  Direct I/O is read-tested first; `--no-direct` is an explicit buffered retry.
+* Actual read-only device open and advisory drive locking precede imaging.
+  Mounts are rechecked before each pass. Archive/source descriptors are pinned
+  for the child via `/proc/self/fd`; no shell, source writes, sudo, or auto-unmount.
+  Free-space policy reserves a full image plus max(10%,64 MiB), even on resume.
+* Strict map parsing requires the complete contiguous, sector-aligned domain.
+  Completion requires both passes succeeding, all bytes recovered, exact image
+  size, matching recovered image samples, and at least one original source
+  fingerprint still matching. Zero exit status alone is insufficient. If all
+  original samples are unreadable, retain recovery but do not claim complete.
+* Samples at start/sector 16/midpoint/end plus available label/layout are identity
+  evidence, not unique revision proof. Resume always requires physical disc/revision
+  confirmation; an observed mismatch cannot be overridden. A changed/unidentifiable
+  last drive additionally requires `--confirm-drive-change` (serial when available).
+* Resume validates original fixed pair, map/image consistency, recovered samples,
+  and saved fixity if sealed. Unexpected additions or corruption block reopening.
+  Previous metadata/map/manifest are saved in `.cdarchive-history/resume-ID/`
+  before unsealing. Hard-killed unsealed runs have no whole-image fixity baseline;
+  map/image/sample checks and explicit operator review are still required.
+* Metadata retains `iso_acquisition` (paths, original identity, last drive, recovery
+  summary), backend/version, UTC dump time, executed argv and attempt records.
+  Logs include combined stdout/stderr and map snapshots per pass. `read_errors`
+  means outstanding failed sectors; cumulative attempts remain in backend logs.
+  `seal_result` is an ISO-specific completion path; it must not be reused to
+  certify a raw dump without raw artifact/error validation.
+* Ctrl-C/SIGTERM while a backend runs requests SIGINT for map save, escalates
+  to SIGTERM/SIGKILL if necessary, and seals stopped partial recovery when possible.
+  If a child cannot be stopped, do not seal; manual intervention is required.
+  Fatal kills/write failures can leave unsealed archives with partial data retained.
+
+Sources checked: [GNU ddrescue 1.30 manual](https://www.gnu.org/software/ddrescue/manual/ddrescue_manual.html),
+Linux `linux/cdrom.h` / `scsi/sg.h`, and the
+[Linux CD driver](https://github.com/torvalds/linux/blob/master/drivers/cdrom/cdrom.c).
+GNU ddrescue 1.30 was built from upstream source **under /tmp only**, without
+installation, to test real acquisition and resume on synthetic regular files.
+Other accepted releases need integration testing. Real optical profiles,
+damaged media, second-drive recovery and NAS behavior remain untested.
+
+Repeat validation with an installed or temporary backend:
+
+```sh
+CDARCHIVE_TEST_DDRESCUE=/path/to/ddrescue PYTHONDONTWRITEBYTECODE=1 \
+  python3 -m unittest discover -s tests -p 'test_cdarchive*.py' -v
+```
+
+Without that environment variable the integration test uses PATH's ddrescue, or
+skips when unavailable. Synthetic probes never write to real block devices.
+
 ### Remaining stages: implementation handoff
 
-**Stage 3 — ddrescue ISO acquisition and resume (next).**
-
-* Recheck upstream and installed GNU ddrescue syntax/mapfile semantics. Add an
-  adapter with structured arguments, version/capability checks and map fixtures.
-  A zero exit status must never substitute for complete recovery evidence.
-* Add `backup` for confirmed ordinary 2048-byte logical-sector data media with
-  explicit `--format iso`, bounded retries, and documented direct-I/O fallback.
-  Establish CD/DVD/track eligibility independently of filesystem signatures.
-  Suitable data-CD fallback requires explicit acknowledgement of its limitations;
-  ambiguous media fails for operator review. Never silently substitute ISO for raw.
-* Validate source, mounts, permissions and conservative free space. Lock the
-  physical drive across archive destinations, in addition to archive locks.
-  Preserve each pass's arguments, stdout/stderr and original image/map pair.
-  Cleanly stop child processes on interruption while retaining partial data/logs.
-* Add evidence-checked acquisition completion using the existing metadata and
-  manifest helpers. Record backend/version, actual UTC dump time, attempts,
-  read errors and recovery evidence. Complete means all expected sectors recovered
-  and validated, then checksum sealing; partial recovery stays incomplete.
-* `resume` must validate schema, original image/map paths and source identity
-  (capacity/layout/label and sampled readable data where practical). Explicitly
-  confirm uncertain identity or changed drives. Never merge different discs or
-  revisions. Preserve old manifests/audit when reopening sealed partial archives;
-  additions-only manifest refresh is intentionally not a resume mechanism.
-* Acceptance/tests: complete/incomplete maps, missing ranges, backend failures,
-  process interruption, mounted/ambiguous devices, insufficient space, drive locks,
-  changed-disc refusal, second-drive confirmation and no truncation. Manual DVD
-  imaging and interrupted-resume tests still required.
-
-**Stage 4 — Redumper raw acquisition.**
+**Stage 4 — Redumper raw acquisition (next).**
 
 * Validate a supported upstream release's flags and real output fixtures; record
   versions and drive restrictions. Map the optical block device to its Linux
@@ -177,8 +229,11 @@ No optical hardware, imaging backend, media classification, or NAS was validated
   Validate actual NAS locking/durability and verification after copying; mocks
   do not establish hardware or network-filesystem compatibility.
 
-This order follows the numbered milestones: ddrescue next, then Redumper as the
-first raw backend. These items describe remaining work, not completed features.
+Stage 3 code is implemented; before relying on it operationally, run healthy DVD,
+single-track Mode 1 CD, damaged-disc, interrupted recovery and second-drive tests
+and verify the copied archive on the actual NAS. Keep these hardware acceptance
+items open even when synthetic tests pass. Then implement Redumper as the first
+raw backend. Stages 4–5 describe remaining work, not completed features.
 Continue within the user's authorization when assigned the next stage.
 
 ## 1. Mission

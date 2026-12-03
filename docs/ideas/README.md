@@ -10,7 +10,7 @@ and add it to this index. Update existing ideas when planning continues.
 
 | Idea | Status | Last reviewed | Goal |
 | --- | --- | --- | --- |
-| [CDArchive optical preservation](cdarchive-plan.md) | ready | 2026-11-30 | Stages 1–2 implemented: preparation, archive lifecycle and verification. Next: ddrescue acquisition/resume; remaining stages recorded for handoff. |
+| [CDArchive optical preservation](cdarchive-plan.md) | ready | 2026-12-02 | Stages 1–3 implemented, including ddrescue ISO acquisition/resume. Next: Redumper raw imaging; real optical/NAS validation remains open. |
 | [Automatic catalog refresh](automatic-catalog-refresh.md) | proposed | 2026-09-15 | Refresh the model catalog after successful archive operations. |
 | [Model storage capacity checks](model-storage-capacity-check.md) | proposed | 2026-09-15 | Estimate required disk space before writing model artifacts. |
 | [Move shell credentials into SOPS](sops-shell-secrets.md) | proposed | 2026-11-23 | Replace plaintext credentials in shell startup files with SOPS-encrypted, lazily loaded secrets. |

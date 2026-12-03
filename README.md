@@ -9,9 +9,9 @@ Media commands include `png-to-jpeg`, `video-to-gif`, and `video-to-mp4` for
 converting legacy videos to browser-friendly MP4 files for copyparty. See the
 [media guide](scripts/media/README.md) for installation, usage, and GPU options.
 
-`cdarchive` provides optical-media preparation on Linux, archive initialization
-and sealing, and standalone checksum verification. Imaging and resume are planned
-for later stages. See the [CDArchive guide](docs/guides/cdarchive.md).
+`cdarchive` provides Linux optical-media preparation, explicit logical ISO
+acquisition/resume with GNU ddrescue, and standalone archive verification.
+Raw CD imaging remains planned. See the [CDArchive guide](docs/guides/cdarchive.md).
 
 Model archives preserve immutable repository revisions, verified NAS/backup
 copies, and separate GGUF conversions with reproducible recipe records using

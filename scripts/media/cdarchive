@@ -18,8 +18,9 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from cdarchive_archive import ArchiveError, finalize, initialize, refresh, verify
+from cdarchive_iso import acquire
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 LOG = logging.getLogger('cdarchive')
 
 
@@ -41,7 +42,7 @@ DEPENDENCIES = {
                    ('--version',), r'^\d+', 'Install udev if identity details are needed.'),
         Dependency('blkid', 'optional filesystem signature probe', (),
                    ('--version',), r'blkid.*util-linux', 'Install util-linux.'),
-        Dependency('ddrescue', 'future logical ISO acquisition', ('ddrescue',),
+        Dependency('ddrescue', 'logical ISO acquisition (supported: GNU 1.27–1.30)', ('ddrescue',),
                    ('--version',), r'GNU ddrescue',
                    'Install GNU ddrescue (Ubuntu: sudo apt install gddrescue), not dd_rescue.'),
         Dependency('redumper', 'future raw CD acquisition', ('redumper',),
@@ -93,7 +94,13 @@ def dependency_report(dependency, timeout):
                               'absolute paths and MOUNTPOINTS; update util-linux.')
                 return report
         report.update(status='installed', detail='Version probe passed.')
-        if dependency.name in ('redumper', 'ddrescue'):
+        if dependency.name == 'ddrescue':
+            version = re.search(r'GNU ddrescue 1\.(\d+)(?:\.\d+)?\b', banner)
+            if not version or not 27 <= int(version[1]) <= 30:
+                report.update(status='unsupported', detail='ISO adapter supports GNU ddrescue 1.27–1.30.')
+            else:
+                report['detail'] = 'Accepted version; acquisition also checks flags, media and device access.'
+        if dependency.name == 'redumper':
             report['detail'] = 'Executable responds; imaging adapter/version and drive support '
             report['detail'] += 'are not validated in this stage.'
     except ArchiveError as error:
@@ -142,6 +149,15 @@ def discover_drives(timeout):
         nodes = json.loads(result.stdout)['blockdevices']
         drives = {}
 
+        def subtree_mounts(item):
+            mounts = item.get('mountpoints', [])
+            if not isinstance(mounts, list) or any(value is not None and not isinstance(value, str) for value in mounts):
+                raise ValueError('invalid mountpoints')
+            children = item.get('children', [])
+            if not isinstance(children, list) or any(not isinstance(child, dict) for child in children):
+                raise ValueError('invalid child device')
+            return [value for value in mounts if value] + [value for child in children for value in subtree_mounts(child)]
+
         def visit(items):
             if not isinstance(items, list):
                 raise ValueError('blockdevices/children must be arrays')
@@ -166,7 +182,7 @@ def discover_drives(timeout):
                     drives[name] = {'device': name, 'model': item.get('model'),
                                     'firmware': item.get('rev'), 'size_bytes': size,
                                     'read_only': None if ro is None else bool(ro),
-                                    'mountpoints': [value for value in mounts if value]}
+                                    'mountpoints': sorted(set(subtree_mounts(item)))}
                 visit(item.get('children', []))
         visit(nodes)
         return sorted(drives.values(), key=lambda drive: drive['device'])
@@ -259,7 +275,7 @@ def doctor(args, config_path, timeout):
             code = max(code, 3 if report['status'] == 'missing' else 1)
     result = {'version': VERSION, 'system': platform.system(), 'architecture': platform.machine(),
               'config': str(config_path), 'dependencies': reports, 'drives': [], 'warnings': [],
-              'note': 'Imaging and resume are not implemented. Archive fixity checks are available.'}
+              'note': 'ISO backup/resume uses GNU ddrescue 1.27–1.30. Raw imaging is not implemented.'}
     if args.backend:
         result['selected_backend'] = args.backend
     try:
@@ -300,7 +316,7 @@ def parser():
     common.add_argument('--verbose', action='store_true', help='show probe commands on stderr')
     common.add_argument('--non-interactive', action='store_true', help='never prompt (already the default)')
     result = argparse.ArgumentParser(description=__doc__, parents=[common],
-                                     epilog='Stage 2: archive lifecycle and fixity; backup and resume are not yet available.')
+                                     epilog='Stage 3: logical ISO acquisition/resume and fixity; raw imaging is not yet available.')
     result.add_argument('--version', action='version', version=f'cdarchive {VERSION}')
     commands = result.add_subparsers(dest='command', required=True)
     for name, help_text in (('doctor', 'diagnose dependencies and permissions'),
@@ -322,6 +338,32 @@ def parser():
         init.add_argument('--' + option)
     init.add_argument('--disc-number', type=int)
     init.add_argument('--json', action='store_true')
+    backup = commands.add_parser('backup', parents=[common], help='acquire a confirmed logical ISO using ddrescue')
+    backup.add_argument('--title', required=True)
+    backup.add_argument('--category', default='uncategorized')
+    backup.add_argument('--output', help='archive root (or configured output)')
+    for option in ('publisher', 'date', 'part-number', 'revision', 'condition', 'notes'):
+        backup.add_argument('--' + option)
+    backup.add_argument('--disc-number', type=int)
+    backup.add_argument('--format', choices=('iso', 'raw'), required=True,
+                        help='ISO must be explicit; raw is not yet implemented')
+    backup.add_argument('--media', choices=('data-dvd', 'mode1-cd'), required=True,
+                        help='operator-reviewed media type; checked against read-only MMC probes')
+    backup.add_argument('--acknowledge-iso-limitations', action='store_true',
+                        help='required for CD fallback: ISO omits raw/subchannel/protection properties')
+    resume = commands.add_parser('resume', parents=[common], help='resume the original ISO/map pair after identity checks')
+    resume.add_argument('archive', type=Path)
+    resume.set_defaults(format='iso')
+    resume.add_argument('--confirm-disc-identity', action='store_true',
+                        help='confirm the original disc and revision, in addition to automated checks')
+    resume.add_argument('--confirm-drive-change', action='store_true',
+                        help='acknowledge a changed or unidentifiable drive; never overrides a disc mismatch')
+    for command in (backup, resume):
+        command.add_argument('--device', help='explicit optical block device; required for resume')
+        command.add_argument('--backend', choices=('ddrescue', 'redumper'), default='ddrescue')
+        command.add_argument('--retries', type=int, default=3, help='retry passes, 0–10 (default: 3)')
+        command.add_argument('--no-direct', action='store_true', help='explicitly use buffered I/O for the recovery pass')
+        command.add_argument('--json', action='store_true')
     for name, description in (('finalize', 'seal existing payloads without certifying acquisition'),
                                ('verify', 'check saved hashes; no optical tools needed'),
                                ('manifest-refresh', 'accept additions only, preserving the old manifest')):
@@ -378,7 +420,7 @@ def main(argv=None):
         if sys.version_info < (3, 10):
             raise ArchiveError('Python 3.10+ is required.', 3)
         # Saved archives must remain verifiable independently of local drive configuration.
-        config, config_path = ({}, None) if args.command in ('verify', 'finalize', 'manifest-refresh') else \
+        config, config_path = ({}, None) if args.command in ('verify', 'finalize', 'manifest-refresh', 'resume') else \
             load_config(getattr(args, 'config', None))
         for key in ('device', 'output', 'backend'):
             if hasattr(args, key) and getattr(args, key) is None:
@@ -398,6 +440,17 @@ def main(argv=None):
             report, code = finalize(args.archive, args.status, dry_run)
         elif args.command == 'verify':
             report, code = verify(args.archive, args.recursive)
+        elif args.command in ('backup', 'resume'):
+            if args.command == 'resume' and not args.device:
+                raise ArchiveError('resume requires explicit --device; saved machine paths are not reused.', 2)
+            drive = select_drive(discover_drives(timeout), args.device)
+
+            def check_mounts(original):
+                current = select_drive(discover_drives(timeout), original['device'])
+                if current['mountpoints'] or current['size_bytes'] != original['size_bytes']:
+                    raise ArchiveError('Source is now mounted or its capacity changed; acquisition stopped.')
+
+            report, code = acquire(args, drive, shutil.which('ddrescue'), run_probe, timeout, check_mounts)
         else:
             report, code = refresh(args.archive, args.reason, dry_run)
         emit(report, args.json)
