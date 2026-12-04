@@ -3,7 +3,10 @@
 Setup: run `./install.sh --dry-run`, then `./install.sh` (add `--with-shell` to append
 managed blocks to your existing `~/.zshrc`/`~/.zshenv`; nothing is replaced).
 Machine-specific settings go in `~/.config/dotfiles/local.zsh` and `local.zshenv`.
-In Claude Code, ask it to set up the dotfiles or run `/dotfiles-setup`.
+From this checkout, run `/skill:dotfiles-setup` in Pi or `/dotfiles-setup` in Claude Code
+for guided setup. The shared skill reports missing dependencies and asks before
+installing packages or applying changes. For Bash on Linux, omit `--with-shell`;
+that flag is for zsh only.
 
 Media commands include `png-to-jpeg`, `video-to-gif`, and `video-to-mp4` for
 converting legacy videos to browser-friendly MP4 files for copyparty. See the
