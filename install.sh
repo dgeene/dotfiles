@@ -26,6 +26,7 @@
 #   bin/*                 -> $HOME/.local/bin/
 #   config/nvim           -> $XDG_CONFIG_HOME/nvim
 #   config/tmux           -> $XDG_CONFIG_HOME/tmux
+#   config/rex            -> $XDG_CONFIG_HOME/rex
 #   config/wireplumber    -> $XDG_CONFIG_HOME/wireplumber (only if wireplumber is installed)
 #
 # Existing files are never replaced silently. Without a TTY, conflicts are
@@ -78,6 +79,7 @@ plan() {
     done
     printf '%s\t%s\n' "$REPO/config/nvim" "$XDG_CONFIG_HOME/nvim"
     printf '%s\t%s\n' "$REPO/config/tmux" "$XDG_CONFIG_HOME/tmux"
+    printf '%s\t%s\n' "$REPO/config/rex" "$XDG_CONFIG_HOME/rex"
     if command -v wireplumber >/dev/null 2>&1; then
         printf '%s\t%s\n' "$REPO/config/wireplumber" "$XDG_CONFIG_HOME/wireplumber"
     fi
