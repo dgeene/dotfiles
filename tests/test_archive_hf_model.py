@@ -136,6 +136,8 @@ class ArchiveTests(unittest.TestCase):
         paths = self.download()
         record = archive.read_json(next((paths.local_model / archive.PROVENANCE_DIR).glob('download-*.json')))
         self.assertEqual(record['repository_commit'], COMMIT)
+        self.assertEqual(record['hub_metadata']['siblings'], self.info()['siblings'])
+        self.assertEqual(record['tools']['archiver'], archive.ARCHIVER_VERSION)
         file = record['files'][0]
         self.assertEqual(file['sha256'], hashlib.sha256(self.files[file['path']]).hexdigest())
         verify = next(c for c in self.calls if c[:3] == ['hf', 'cache', 'verify'])
@@ -153,6 +155,15 @@ class ArchiveTests(unittest.TestCase):
         self.assertTrue(report['warnings'])
         verify = next(c for c in self.calls if c[:3] == ['hf', 'cache', 'verify'])
         self.assertNotIn('--fail-on-missing-files', verify)
+
+    def test_empty_card_metadata_is_not_silently_complete(self):
+        original = self.info
+        def empty_card(*unused):
+            return {**original(), 'cardData': {}, 'card_metadata_status': 'empty_or_absent'}
+        with patch.object(self, 'info', side_effect=empty_card):
+            paths = self.download()
+        warnings = archive.verify_snapshot(paths.local_model)['source_assessment']['warnings']
+        self.assertTrue(any('structured model-card metadata' in warning for warning in warnings))
 
     def test_complete_source_passes_strict_checks(self):
         self.download('--require-source-complete')
@@ -379,9 +390,10 @@ class ArchiveTests(unittest.TestCase):
         self.assertFalse(self.paths().local_model.exists())
 
     def test_bad_revision_response_rejected(self):
-        result = subprocess.CompletedProcess([], 0, '{"sha":"main","siblings":[]}')
-        with patch.object(archive.subprocess, 'run', return_value=result), self.assertRaisesRegex(SystemExit, 'valid commit'):
-            archive.model_info(self.args())
+        from types import SimpleNamespace
+        result = SimpleNamespace(sha='main', siblings=[], card_data=None)
+        with self.assertRaisesRegex(SystemExit, 'invalid commit'):
+            archive.normalize_model_info(result)
 
     def test_all_supporting_assets_preserved_without_execution(self):
         additions = {'chat_template.jinja': b'template', 'preprocessor_config.json': b'{}',

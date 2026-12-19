@@ -30,6 +30,7 @@ DEFAULT_LOCAL_ROOT = str(Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".lo
 PROVENANCE_DIR = "archive-provenance"
 SNAPSHOT = f"{PROVENANCE_DIR}/snapshot.json"
 MODEL_LAYOUTS = {"source": Path("source/huggingface"), "gguf": Path("inference/gguf")}
+ARCHIVER_VERSION = "2"
 
 
 @dataclass(frozen=True)
@@ -483,6 +484,8 @@ def dependency_records(args: argparse.Namespace) -> list[dict]:
 def assess_source(root: Path, info: dict, names: list[str], dependencies: list[dict]) -> dict:
     """Structural checks only: never load weights or execute repository code."""
     warnings = []
+    if info.get("card_metadata_status") == "empty_or_absent":
+        warnings.append("Hub returned no structured model-card metadata; lineage and license metadata are unknown; review the archived README.")
     selected = set(names)
     repo_files = {s["rfilename"] for s in info["siblings"]}
     omitted = sorted(repo_files - selected)
@@ -636,18 +639,91 @@ def download_model(args: argparse.Namespace, paths: ArchivePaths,
     return write_provenance(args, paths, info, names, endpoint, started_at, completed_at)
 
 
-def model_info(args: argparse.Namespace) -> dict:
-    """Use the CLI's authentication and endpoint settings, including cached login."""
-    command = ["hf", "models", "info", args.hf_repo, "--revision", args.revision or "main",
-               "--expand", "sha,siblings,cardData", "--format", "json"]
-    result = subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True)
+def preflight_hf(args: argparse.Namespace) -> dict:
+    """Check CLI capabilities before any download; never probe authentication."""
+    require_command("hf")
+    checks = [(["download"], ["--local-dir", "--revision", "--include", "--exclude",
+                              "--force-download", "--max-workers"])]
+    if not args.skip_upstream_verification:
+        checks.append((["cache", "verify"], ["--local-dir", "--revision", "--fail-on-missing-files"]))
+    for command, options in checks:
+        try:
+            result = subprocess.run(["hf", *command, "--help"], check=True,
+                                    capture_output=True, text=True, timeout=30)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise SystemExit(f"ERROR: hf {' '.join(command)} unavailable; install a compatible Hugging Face CLI") from error
+        if any(option not in result.stdout for option in options):
+            raise SystemExit(f"ERROR: hf {' '.join(command)} lacks required options; update the Hugging Face CLI")
     try:
-        info = json.loads(result.stdout)
-        if not re.fullmatch(r"[0-9a-fA-F]{40}", info["sha"]) or not isinstance(info["siblings"], list):
-            raise ValueError("missing commit or file list")
-    except (ValueError, KeyError, TypeError) as error:
-        raise SystemExit("ERROR: hf models info did not return a valid commit and file list") from error
-    return info
+        result = subprocess.run(["hf", "version"], check=True, capture_output=True, text=True, timeout=30)
+        match = re.search(r"\b(?:version[=: ]+)?(\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*))\b", result.stdout)
+        if not match:
+            raise ValueError("unrecognized version output")
+    except (subprocess.SubprocessError, OSError, ValueError) as error:
+        raise SystemExit("ERROR: cannot determine hf version; install a compatible Hugging Face CLI") from error
+    return {"archiver": ARCHIVER_VERSION, "python": sys.version.split()[0], "hf_cli": match.group(1)}
+
+
+def hub_error(error: Exception) -> str:
+    """Do not expose raw HTTP errors, URLs, or authentication headers."""
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if status in (401, 403):
+        return "Hub access denied; check HF_TOKEN or hf auth login and accept any gated-model terms"
+    if status == 404:
+        return "Hub repository/revision unavailable; check its name, revision, and access permissions"
+    if status == 429:
+        return "Hub rate limit reached; retry later"
+    return "Hub metadata request failed; check network/endpoint availability and SDK compatibility, then retry"
+
+
+def normalize_model_info(value) -> dict:
+    """Serialize card data explicitly: generic CLI serialization can lose it."""
+    try:
+        commit = value.sha
+        siblings = value.siblings
+        card = value.card_data
+        if card is not None and hasattr(card, "to_dict"):
+            card = card.to_dict()
+        if (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", commit)
+                or not isinstance(siblings, list) or not siblings
+                or (card is not None and not isinstance(card, dict))):
+            raise ValueError("invalid metadata")
+        names = [s.rfilename for s in siblings]
+        if any(not isinstance(n, str) or not n or n.startswith("/") or "\\" in n
+               or any(p in {"", ".", ".."} for p in n.split("/")) for n in names):
+            raise ValueError("unsafe filename")
+        if len(set(names)) != len(names):
+            raise ValueError("duplicate filenames")
+        result = {"sha": commit.lower(), "siblings": [{"rfilename": n} for n in names],
+                  "cardData": card or {},
+                  "card_metadata_status": "present" if card else "empty_or_absent"}
+        json.dumps(result)
+        return result
+    except (AttributeError, ValueError, TypeError) as error:
+        raise SystemExit("ERROR: Hub returned invalid commit, file list, or model-card metadata; no download started") from error
+
+
+def model_info(args: argparse.Namespace) -> dict:
+    """SDK metadata and CLI downloads share standard HF login/endpoint settings."""
+    endpoint = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+    parsed = urlsplit(endpoint)
+    if (parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username
+            or parsed.password or parsed.query or parsed.fragment):
+        raise SystemExit("ERROR: HF_ENDPOINT must be an HTTP(S) URL without credentials, query, or fragment")
+    try:
+        import huggingface_hub
+        from huggingface_hub import HfApi
+    except ImportError as error:
+        raise SystemExit("ERROR: downloads require huggingface_hub in this Python environment; use a virtual environment or uv run --with huggingface_hub python scripts/ai/archive-hf-model ...") from error
+    args.download_tools = preflight_hf(args)
+    args.download_tools["huggingface_hub"] = huggingface_hub.__version__
+    try:
+        value = HfApi(endpoint=endpoint).model_info(
+            args.hf_repo, revision=args.revision or "main",
+            expand=["sha", "siblings", "cardData"], timeout=30)
+    except Exception as error:
+        raise SystemExit(f"ERROR: {hub_error(error)}") from error
+    return normalize_model_info(value)
 
 
 def selected_repo_files(info: dict, args: argparse.Namespace) -> list[str]:
@@ -701,6 +777,8 @@ def write_provenance(args: argparse.Namespace, paths: ArchivePaths, info: dict,
         "download_started_at": started_at, "download_completed_at": completed_at,
         "timestamp_note": "UTC interval for download and optional upstream verification; files may be reused from cache",
         "model_kinds": kinds or ["unknown"],
+        "tools": getattr(args, "download_tools", {"archiver": ARCHIVER_VERSION}),
+        "hub_metadata": info,
         "declared_base_model": card.get("base_model"),
         "declared_base_model_relation": card.get("base_model_relation"),
         "include": args.include, "exclude": args.exclude,

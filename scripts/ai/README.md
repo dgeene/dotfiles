@@ -30,12 +30,33 @@ precision, lineage, or compatibility with a particular converter/runtime.
 
 ## Requirements
 
-- Python 3.9+; no additional Python packages required by this script.
-- For downloads: `hf` supporting `models info --revision --expand --format json`,
-  `download --local-dir --revision`, and
-  `cache verify --local-dir --revision --fail-on-missing-files`. Authentication
-  uses the CLI's existing login or `HF_TOKEN`; do not put credentials in recipes
-  or command arguments.
+- Python 3.9+ for offline operations; no additional Python packages for sync,
+  verification, conversion recording, or packaging.
+- For downloads: `huggingface_hub` in the Python interpreter running the script,
+  supporting `HfApi.model_info(expand=...)`, and `hf` supporting
+  `download --local-dir --revision` and
+  `cache verify --local-dir --revision --fail-on-missing-files`.
+  The CLI's required options and version are checked before download. Authentication
+  uses standard saved Hub login or `HF_TOKEN`; do not put credentials in recipes
+  or command arguments. `HF_ENDPOINT` must be an HTTP(S) URL without embedded
+  credentials, query, or fragment.
+
+The SDK retrieves metadata and explicitly serializes model-card fields: some CLI
+versions lose these fields in `hf models info --format json`. A CLI installed in
+an isolated environment does not make the SDK available to system Python. Use a
+virtual environment, or (with `uv` available):
+
+```sh
+uv run --with huggingface_hub python scripts/ai/archive-hf-model Qwen/Qwen3-8B --download
+```
+
+Run that example from the checkout root. Use a Python version supported by the
+installed SDK (recent SDK releases may require newer Python than offline operations).
+CLI and SDK versions may differ; both are recorded. Compatibility is capability-based,
+not a guarantee that every past or future release works. See development checks
+below for the opt-in live contract test.
+Additional requirements:
+
 - For NAS/backup copies: `rsync` (including the older macOS version).
 - For `.tar.zst`: `zstd`. Uncompressed `.tar` needs only Python.
 
@@ -158,7 +179,12 @@ the separately included metadata files and publish a snapshot with warnings.
 
 Each download resolves a full commit before selecting or fetching files. It
 records repository URLs, selected files, UTC invocation times, sizes, local
-SHA-256 hashes, format labels, and declared model-card lineage. Times refer to
+SHA-256 hashes, format labels, declared model-card lineage, archiver/Python/CLI/SDK
+versions, and normalized Hub metadata including the complete returned card fields.
+Empty or absent structured card metadata is explicitly marked unknown and produces
+an assessment warning; it is not treated as proof that no lineage or terms exist.
+This also makes `--require-source-complete` fail until reviewed using normal mode.
+Existing sealed snapshots are never enriched in place; their provenance stays unchanged. Times refer to
 the invocation and may include reuse of cached bytes. Mutable `.cache` metadata
 is removed from the tool-owned staging directory before publication.
 
@@ -640,3 +666,22 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
 
 Run from the repository root. Tests use small temporary fixtures and mocked Hub
 calls; rsync transfers and tar/zstd restore checks run locally when available.
+The default suite makes no Hub requests.
+
+Opt in to actual SDK/CLI contract checks (public model metadata, a small README
+file in temporary storage, repeated include/exclude options, and upstream verification;
+no weights or model code are loaded):
+
+```sh
+HF_ARCHIVE_LIVE_TESTS=1 PYTHONDONTWRITEBYTECODE=1 \
+  python3 -m unittest discover -s tests -p 'test_archive_hf_integration.py'
+```
+
+Live checks require network access, `hf`, and the SDK in that Python environment.
+Use public-Hub endpoint settings. Authentication follows the usual HF environment.
+Run these checks when upgrading either CLI or SDK; CLI help checks alone cannot
+prove download/filter semantics. Hub failures report access/revision/rate-limit or
+network/compatibility guidance without copying raw SDK HTTP exception details.
+Downloads and upstream verification still use the CLI's own diagnostics. Interrupted
+downloads remain staged for an explicit retry; transient errors are never treated
+as successful metadata or permission to skip verification.
