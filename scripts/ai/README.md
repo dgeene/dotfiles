@@ -87,6 +87,10 @@ source, staged copies, and any optional tar archive.
 │   └── archive-provenance/
 │       ├── request.json
 │       ├── download-<id>.json
+│       ├── runtime.json          # Candidate artifacts and dependency assessment
+│       ├── runtime/
+│       │   ├── RUNNING.md        # Portable restore/setup overview
+│       │   └── artifacts/<id>/   # Per-artifact guides and applicable examples
 │       └── snapshot.json
 ├── inference/gguf/<owner>/<model>/<full-commit>/
 │   ├── download/                 # GGUF files downloaded from this repo/commit
@@ -210,7 +214,8 @@ Full snapshots preserve custom code, chat templates, processors, and vision/audi
 components when the repository supplies them, but external dependencies and
 architecture-specific requirements still need review. No repository code is run.
 `--require-source-complete` makes all assessment warnings fatal, including filtered
-selections, GGUF artifacts, and unresolved declared base models. Some valid
+selections, GGUF artifacts, and unresolved adapter base requirements. Model-card
+`base_model` ancestry alone is not treated as an inference dependency. Some valid
 repositories will therefore need normal mode and manual review.
 
 For adapters, archive the base model separately and attach its exact identity:
@@ -225,6 +230,129 @@ verified; its repository, commit, and manifest hash are recorded. A missing or
 mismatched declared base is reported. The base weights are not duplicated inside
 the adapter snapshot and must be copied/backed up separately. An adapter remains
 flagged as non-standalone, even when its base dependency is recorded.
+
+## Artifact and dependency manifest
+
+New downloads and newly recorded conversions include
+`archive-provenance/runtime.json` (schema version 1), generated before sealing.
+It is covered by snapshot hashes, verified copies, and tar packaging. No new CLI
+flag or package is required for this structural assessment; no tensor files or
+repository Python modules are loaded. The manifest drives the bundled run guides
+below; it is **not proof that a model can run**.
+
+The manifest describes candidate artifacts independently of directory layout:
+
+- Each single GGUF or standard `-00001-of-00002.gguf` shard group is a separate
+  artifact. Different quantizations and subdirectories stay separate, including
+  repositories containing both GGUF and source weights. Missing numbered shards
+  are listed even if the upstream selection was filtered.
+- Source weight indexes define checkpoint groups. Conventional unindexed source
+  shards are grouped heuristically with a warning. Separate weight formats remain
+  separate groups. A `quantization_config` marks a declared quantized checkpoint;
+  `.safetensors` alone never certifies original precision.
+- `adapter_model*` weights identify candidate adapters. Their `adapter_config.json`
+  declares required base weights where available. Nonstandard adapter names remain
+  uncertain rather than silently inferred to be standalone.
+- Filename-based tokenizer, chat-template, processor, custom-code, and multimodal
+  components are recorded as supporting-file candidates. Recognized projectors
+  and encoders are not presented as standalone main GGUFs. Associations are not
+  verified; root support files may be shared, while a root architecture declaration
+  is not automatically applied to arbitrary nested weights.
+- Local custom-code references from `auto_map` are checked for candidate module
+  files; external code repositories are unresolved dependencies. Imports and
+  transitive package dependencies are not inspected or executed.
+- Omitted support-file candidates are listed for each group. Their applicability
+  may be unknown: a missing projector is not automatically required for text-only
+  use, and tokenizer files may be embedded in GGUF rather than separate files.
+
+Each artifact records its ID, kind, files, optional weight index, declared metadata,
+`missing_files`, support candidates, dependencies, and warnings. `structural_status`
+is `missing_files` or `needs_review`; `runtime_compatibility` is always `untested`.
+No absence of warnings is a runtime certification. GGUF architecture, embedded
+metadata, tensor types, and adapter status are not parsed in this phase. Unrecognized
+formats and auxiliary-only/metadata-only selections are explicitly reported.
+Metadata inspection uses a 4 MiB per-JSON-file bound in the artifact assessment;
+oversized metadata is reported as uninspected, not assumed complete.
+
+Dependency relationships have separate meanings:
+
+| Relationship | Meaning |
+| --- | --- |
+| `ancestry` | Model-card lineage; does not imply that the ancestor is needed for inference. |
+| `runtime` | An adapter base, declared custom-code reference, or candidate supporting file. |
+| `conversion_input` | Source snapshot, converter identity, dependency lock files, and calibration inputs recorded for a local conversion—not automatically inference dependencies. |
+
+`--base-model-dir` supplies verified identities (repository, commit, snapshot hash).
+An exact declared revision match is `pinned_snapshot_supplied`, not a compatibility
+claim. A supplied base whose requested revision is a branch/tag or unspecified is
+`revision_unresolved`; absent matches are `unresolved`. Model/code dependencies
+are never automatically downloaded or copied with the dependent snapshot.
+
+Missing indexed source shards remain fatal as before. Other identified missing
+files are reported in the runtime manifest and download assessment; normal mode
+can preserve incomplete material with warnings. `--require-source-complete` rejects
+these download-assessment warnings, but is **not** a general runtime-ready gate and
+does not certify all runtime-manifest warnings. Conversion recording preserves its
+assessment without executing the recorded recipe or testing the output.
+
+Existing sealed snapshots are reused unchanged, even if they have no `runtime.json`.
+Do not add one by hand: it would invalidate their inventory/baseline. Separate,
+hash-bound companion bundles for old snapshots and catalog runtime-status
+integration remain later phases.
+
+## Bundled run guides
+
+New downloads and conversion imports also contain
+`archive-provenance/runtime/RUNNING.md`. Open this after restoring a snapshot; it
+links to a guide for each artifact under `runtime/artifacts/<stable-id>/RUNNING.md`.
+The ID is derived from the artifact identity, not a guessed model name. Each guide
+includes the exact artifact assessment, missing files, candidate dependencies,
+software prerequisites, memory/backend caveats, and a restore-test checklist.
+These files are sealed, copied and packaged with the model, so no dotfiles checkout
+is needed to read them. No inference framework is installed or executed by archiving.
+
+All generated recipes are **suggested and untested**, not publisher-attested or
+compatibility-certified. No known-good runtime version or lockfile is invented.
+Select compatible runtime commits/package versions from the archived model card
+and runtime documentation, then record a successful test outside the sealed snapshot.
+The download CLI/SDK versions do not identify a tested inference environment.
+
+- **GGUF:** a per-artifact guide contains llama.cpp source/build prerequisites,
+  a reviewed-commit placeholder, CPU CLI and localhost server examples using the
+  selected local GGUF, GPU/backend guidance, split-file and multimodal caveats.
+  Split examples pass the first shard and require the complete shard set.
+- **Ollama:** the GGUF guide explains local installation/service, import/run commands,
+  additional disk usage, architecture/template checks and split-file handling.
+  An adjacent `Modelfile.example` is inert: copy it to a working directory and
+  replace its absolute-path placeholder. No TEMPLATE, stop tokens or SYSTEM prompt
+  are guessed. Use an unused local model name. Projector/adapter pairing remains
+  unresolved where metadata does not establish it.
+- **Source checkpoints:** a conditional Transformers completion example is included
+  only for declared text-generation checkpoints with an architecture, candidate
+  tokenizer, safetensors weights, no identified missing files, and no detected
+  custom-code/multimodal requirement. Loading uses local paths, offline flags,
+  `trust_remote_code=False` and `use_safetensors=True`. The conservative CPU float32
+  example can require much more RAM than the archived precision. Dependencies are
+  installed only in a separate virtual environment after choosing compatible versions.
+  Directory loading selects the runtime's default weight representation; prepare a
+  reviewed working copy when alternative representations coexist.
+- **Other source artifacts:** adapters, declared quantized checkpoints, unknown tasks,
+  image/audio/multimodal models, custom-code models and pickle-based weights receive
+  review instructions rather than a generic runnable example. Adapter bases and
+  frameworks, quantization kernels, task pipelines/processors and custom code need
+  model-specific review. Source profiles explain optional supported conversion to
+  GGUF without assuming every architecture or source precision can be converted.
+
+The guides never download missing model dependencies automatically, enable remote
+code, modify a snapshot, or expose a server publicly. Example commands are for
+manual use after review. Define `MODEL_ROOT` as the absolute restored snapshot path
+and `WORK` as a separate absolute writable directory; replace all version/path
+placeholders first. Install software online before an offline restore drill.
+
+Guide generation resumes idempotently in unfinished staging directories when the
+contents match; conflicts fail without replacing files. Already sealed snapshots
+are reused unchanged, including those with a runtime manifest but no guides.
+Do not retrofit files into them by hand; companion backfill is separate work.
 
 ## Verified NAS and independent copies
 

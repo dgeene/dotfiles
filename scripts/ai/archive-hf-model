@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,8 @@ DEFAULT_LOCAL_ROOT = str(Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".lo
 PROVENANCE_DIR = "archive-provenance"
 SNAPSHOT = f"{PROVENANCE_DIR}/snapshot.json"
 MODEL_LAYOUTS = {"source": Path("source/huggingface"), "gguf": Path("inference/gguf")}
-ARCHIVER_VERSION = "2"
+ARCHIVER_VERSION = "4"
+RUNTIME_MANIFEST = f"{PROVENANCE_DIR}/runtime.json"
 
 
 @dataclass(frozen=True)
@@ -519,7 +521,9 @@ def assess_source(root: Path, info: dict, names: list[str], dependencies: list[d
         warnings.append("GGUF inference artifact; this is not a source checkpoint for new quantizations.")
     card = info.get("cardData") or info.get("card_data") or {}
     base = adapter.get("base_model_name_or_path") or card.get("base_model")
-    bases = base if isinstance(base, list) else [base] if isinstance(base, str) else []
+    # Model-card ancestry is not a runtime dependency of a merged checkpoint.
+    required_base = adapter.get("base_model_name_or_path")
+    bases = [required_base] if isinstance(required_base, str) else []
     archived_bases = {d["repository"]: d["repository_commit"] for d in dependencies}
     for base_id in bases:
         if base_id not in archived_bases:
@@ -536,6 +540,429 @@ def assess_source(root: Path, info: dict, names: list[str], dependencies: list[d
             "quantization_config": config.get("quantization_config"),
             "declared_base_model": base, "declared_base_revision": adapter.get("revision"),
             "base_snapshots": dependencies, "warnings": warnings}
+
+
+def artifact_manifest(root: Path, names: list[str], info: dict,
+                      dependencies: list[dict], conversion: dict | None = None) -> dict:
+    """Conservative file/config inspection; no tensor loading or repository code execution.
+
+    Groups describe candidate artifacts, not certified runnable models. GGUF header
+    inspection and runtime compatibility tests are intentionally separate work.
+    """
+    selected = set(names)
+    upstream = {s["rfilename"] for s in info.get("siblings", [])}
+    card = info.get("cardData") or info.get("card_data") or {}
+    issues = []
+    groups = []
+    assigned = set()
+
+    def config(parent: Path, filename: str) -> dict:
+        name = (parent / filename).as_posix()
+        if name not in selected:
+            return {}
+        path = root / name
+        if path.stat().st_size > 4 * 1024 * 1024:
+            issues.append(f"Metadata exceeds inspection limit: {name}")
+            return {}
+        return read_json(path)
+
+    def role(name: str) -> str | None:
+        base = Path(name).name.lower()
+        if base.startswith(("optimizer.", "scheduler.", "rng_state", "training_args.", "scaler.")):
+            return "training_state"
+        if (re.search(r"(?:^|[._-])(?:mmproj|projector|vision_encoder|audio_encoder)(?:[._-]|$)", base)
+                or (Path(name).suffix.lower() in {".safetensors", ".bin", ".gguf"}
+                    and any(p.lower() in {"vision", "audio", "projector"} for p in Path(name).parts[:-1]))):
+            return "multimodal_component"
+        if base.startswith(("tokenizer", "vocab", "merges", "special_tokens", "added_tokens")) or base in {"spiece.model", "tekken.json"} or base.endswith(".tiktoken"):
+            return "tokenizer"
+        if base.startswith("chat_template"):
+            return "chat_template"
+        if base.startswith(("preprocessor", "processor", "feature_extractor")):
+            return "processor"
+        if name.endswith(".py"):
+            return "custom_code"
+        if base in {"config.json", "generation_config.json", "adapter_config.json", "model_index.json"}:
+            return "configuration"
+        return None
+
+    support = [{"path": name, "role": role(name), "basis": "filename heuristic"}
+               for name in sorted(selected) if role(name)]
+    auxiliary = {s["path"] for s in support if s["role"] in {"multimodal_component", "training_state"}}
+
+    def add_group(identifier: str, kind: str, files: list[str], missing=None, index=None):
+        assigned.update(files)
+        group = {"id": identifier, "kind": kind, "files": sorted(files),
+                 "basis": "filenames/config declarations; tensor contents uninspected",
+                 "missing_files": sorted(missing or []), "dependencies": [],
+                 "warnings": [], "runtime_compatibility": "untested"}
+        if index:
+            group["weight_index"] = index
+        groups.append(group)
+        return group
+
+    # A GGUF variant is independent of other quantizations in the same repository.
+    # Standard split suffixes carry an explicit shard count even when filters omitted files.
+    splits = {}
+    for name in sorted(selected):
+        if not name.lower().endswith(".gguf") or name in auxiliary:
+            continue
+        match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})(\.gguf)", name, re.IGNORECASE)
+        if match:
+            prefix, number, count, extension = match.groups()
+            splits.setdefault((prefix, int(count), extension), []).append((name, int(number)))
+        else:
+            group = add_group("gguf:" + name, "gguf", [name])
+            group["quantization"] = file_format(name).get("quantization")
+    for (prefix, count, extension), shards in sorted(splits.items()):
+        files = [name for name, _ in shards]
+        if not 1 <= count <= 10000 or any(not 1 <= n <= count for _, n in shards):
+            group = add_group("gguf:" + prefix + f":{count}", "gguf", files)
+            group["warnings"].append("Invalid or excessive split-GGUF shard numbering; manual review required.")
+        else:
+            expected = {f"{prefix}-{n:05d}-of-{count:05d}{extension}" for n in range(1, count + 1)}
+            group = add_group("gguf:" + prefix + f":{count}", "gguf", files, expected - selected)
+        group["quantization"] = file_format(files[0]).get("quantization")
+        group["split"] = True
+
+    # Weight indexes explicitly define a checkpoint. Distinct representations stay separate.
+    for name in sorted(selected):
+        if not name.endswith((".safetensors.index.json", ".bin.index.json")):
+            continue
+        parent = Path(name).parent
+        mapping = config(parent, Path(name).name).get("weight_map")
+        if not isinstance(mapping, dict) or not mapping:
+            issues.append(f"Unusable weight index: {name}")
+            continue
+        refs = set()
+        for shard in mapping.values():
+            if (not isinstance(shard, str) or not shard or "\\" in shard or shard.startswith("/")
+                    or any(p in {"", ".", ".."} for p in shard.split("/"))):
+                raise SystemExit(f"ERROR: unsafe shard reference in {name}")
+            refs.add((parent / shard).as_posix())
+        add_group("source:" + name, "source_checkpoint", sorted(refs & selected), refs - selected, index=name)
+
+    # Without an index, group conventional source shards by prefix, format and parent.
+    source_splits = {}
+    for name in sorted(selected - assigned - auxiliary):
+        if file_format(name)["model_kind"] != "source_format_weights":
+            continue
+        match = re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})(\.(?:safetensors|bin))", name)
+        if match:
+            prefix, number, count, extension = match.groups()
+            source_splits.setdefault((prefix, int(count), extension), []).append((name, int(number)))
+        else:
+            add_group("source:" + name, "source_checkpoint", [name])
+    for (prefix, count, extension), shards in sorted(source_splits.items()):
+        files = [n for n, _ in shards]
+        missing = []
+        if 1 <= count <= 10000 and all(1 <= n <= count for _, n in shards):
+            missing = set(f"{prefix}-{i:05d}-of-{count:05d}{extension}" for i in range(1, count + 1)) - selected
+        group = add_group("source:" + prefix + extension + f":{count}", "source_checkpoint", files, missing)
+        group["warnings"].append("Shards inferred from filenames without an index; grouping/completeness needs review.")
+
+    def external(group: dict, target, revision, purpose: str, evidence: str):
+        matches = [d for d in dependencies if d["repository"] == target]
+        exact = [d for d in matches if revision and d["repository_commit"] == revision]
+        group["dependencies"].append({"relationship": "runtime", "purpose": purpose,
+            "repository": target, "requested_revision": revision, "evidence": evidence,
+            "archived_snapshots": matches,
+            "status": "pinned_snapshot_supplied" if exact else "revision_unresolved" if matches else "unresolved"})
+        if not exact:
+            group["warnings"].append(f"{purpose}: exact compatible dependency revision remains unresolved.")
+
+    for group in groups:
+        location = group.get("weight_index") or group["files"][0]
+        parent = Path(location).parent
+        cfg = config(parent, "config.json")
+        adapter = config(parent, "adapter_config.json")
+        # Root support files may be shared, but do not silently apply a root config
+        # to arbitrary nested components or sub-models.
+        local_support = [s for s in support if s["role"] != "training_state"
+                         and Path(s["path"]).parent in {parent, Path(".")}]
+        group["supporting_files"] = local_support
+        group["declared_architectures"] = cfg.get("architectures")
+        group["declared_model_type"] = cfg.get("model_type")
+        group["declared_dtype"] = cfg.get("dtype", cfg.get("torch_dtype"))
+        group["declared_quantization"] = cfg.get("quantization_config")
+        group["dependencies"].extend({"relationship": "runtime", "purpose": s["role"],
+                                      "path": s["path"], "status": "candidate_present",
+                                      "evidence": "filename; applicability unverified"} for s in local_support)
+        if group["kind"] == "gguf":
+            group["warnings"].append("GGUF architecture, tensor types, embedded tokenizer/template and adapter status are uninspected; runtime support is unknown.")
+        else:
+            is_adapter = any(Path(n).name.startswith("adapter_model") for n in group["files"])
+            if is_adapter:
+                group["kind"] = "adapter"
+                external(group, adapter.get("base_model_name_or_path"), adapter.get("revision"),
+                         "base_weights", (parent / "adapter_config.json").as_posix())
+                if not adapter:
+                    group["missing_files"].append((parent / "adapter_config.json").as_posix())
+            else:
+                if cfg.get("quantization_config"):
+                    group["kind"] = "quantized_source_checkpoint"
+                if not cfg:
+                    group["warnings"].append("No applicable config inspected; task, architecture and external components need review.")
+                if adapter:
+                    group["warnings"].append("Adapter config accompanies nonstandard weights; adapter relationship requires review.")
+            if not any(s["role"] == "tokenizer" for s in local_support):
+                group["warnings"].append("No candidate tokenizer files; may be external or inapplicable to this task.")
+            if not any(s["role"] == "chat_template" or Path(s["path"]).name == "tokenizer_config.json" for s in local_support):
+                group["warnings"].append("No candidate chat template; chat use requires review (not all models are chat models).")
+        if cfg.get("vision_config") is not None or cfg.get("audio_config") is not None or any(s["role"] in {"multimodal_component", "processor"} for s in local_support):
+            group["warnings"].append("Possible multimodal model: processor/encoder/projector requirements and file pairing are unresolved.")
+        for settings_name in ("config.json", "tokenizer_config.json", "processor_config.json"):
+            settings = config(parent, settings_name)
+            auto_map = settings.get("auto_map")
+            if isinstance(auto_map, dict) and auto_map:
+                group["warnings"].append(f"Custom code declared in {settings_name}; review dependencies and code before execution.")
+                for value in auto_map.values():
+                    for ref in value if isinstance(value, list) else [value]:
+                        if isinstance(ref, str) and "--" in ref:
+                            external(group, ref.split("--", 1)[0], None, "custom_code", settings_name)
+                        elif isinstance(ref, str) and re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", ref):
+                            module = (parent / (ref.rsplit(".", 1)[0].replace(".", "/") + ".py")).as_posix()
+                            group["dependencies"].append({"relationship": "runtime", "purpose": "custom_code",
+                                "path": module, "status": "present" if module in selected else "missing",
+                                "evidence": (parent / settings_name).as_posix() + " auto_map"})
+                            if module not in selected:
+                                group["missing_files"].append(module)
+        group["missing_files"] = sorted(set(group["missing_files"]))
+        group["structural_status"] = "missing_files" if group["missing_files"] else "needs_review"
+        group["omitted_support_candidates"] = sorted(n for n in upstream - selected
+            if role(n) not in {None, "training_state"} and Path(n).parent in {parent, Path(".")})
+
+    lineage = card.get("base_model")
+    lineage = lineage if isinstance(lineage, list) else [lineage] if isinstance(lineage, str) else []
+    relationships = [{"relationship": "ancestry", "repository": base,
+                      "evidence": "Hub model card base_model", "required_for_inference": "not_implied"}
+                     for base in lineage if isinstance(base, str)]
+    if conversion:
+        relationships.append({"relationship": "conversion_input", "purpose": "source_checkpoint",
+                              "snapshot": conversion["source"]})
+        relationships.append({"relationship": "conversion_input", "purpose": "converter",
+                              "identity": conversion["converter"], "evidence": "user_reported"})
+        for category in ("dependency_files", "calibration_files"):
+            relationships.extend({"relationship": "conversion_input", "purpose": category, **record}
+                                 for record in conversion.get(category, []))
+    if not groups:
+        issues.append("No candidate main model artifacts recognized; metadata-only, auxiliary-only or unsupported format selection.")
+    return {"schema_version": 1, "assessment": "structural_only",
+            "scope": "Candidate artifact groups; no tensor inspection, code execution, inference test or compatibility guarantee",
+            "declared_library": card.get("library_name"), "declared_task": card.get("pipeline_tag"),
+            "artifacts": groups, "supporting_files": support, "relationships": relationships,
+            "provided_dependency_snapshots": dependencies,
+            "unclassified_files": sorted(selected - assigned - {s["path"] for s in support}
+                                         - {g["weight_index"] for g in groups if "weight_index" in g}),
+            "warnings": issues}
+
+
+def runtime_guide_files(runtime: dict) -> dict[str, str]:
+    """Generate inert, portable documentation; never execute runtime commands.
+
+    Paths in shell examples are quoted as data. Artifact directory names are
+    derived from IDs rather than publisher-controlled path components.
+    """
+    files = {}
+    common = (
+        "**Status: suggested, untested recipe.** No runtime release/commit or package lock "
+        "has been verified for this artifact. Publisher declarations are not test results.\n\n"
+        "Read the archived model card and `archive-provenance/runtime.json` first. "
+        "Resolve missing files and external dependencies before trying these commands. "
+        "Do not enable custom repository code without a separate security review.\n\n"
+        "Set `MODEL_ROOT` to the absolute restored snapshot directory. Work in a separate "
+        "writable directory, never inside the sealed snapshot. Paths below are relative "
+        "to `MODEL_ROOT`; do not substitute Hub IDs for local paths.\n\n"
+        "Choose a runtime version supporting the exact architecture, quantization, task, "
+        "OS and hardware; record it after a successful test. Downloaded CLI/SDK versions "
+        "are not inference runtime versions. Install software while online first. "
+        "Pins alone do not preserve software availability; archive source/packages or "
+        "images separately if required. No software binaries are bundled here.\n\n"
+        "Budget system RAM/VRAM for the selected weights plus context/KV cache and runtime "
+        "overhead. Quantization and total disk size do not establish memory requirements. "
+        "Start with one request and short context. CPU execution may be slow; GPU use "
+        "requires a compatible backend and drivers (or Metal/unified memory on macOS).\n\n"
+    )
+    overview = ["# Running this archived model", "", common,
+                "## Restore and verify", "",
+                "Keep the tar checksum sidecar and external snapshot checksum baseline. "
+                "Verify the tar SHA-256 before extraction; extract into a fresh empty "
+                "directory. For `.tar`, use `tar -xf ARCHIVE.tar -C EMPTY_DIR`; for zstd, "
+                "install zstd and use `zstd -dc ARCHIVE.tar.zst | tar -xf - -C EMPTY_DIR` "
+                "with pipeline failure checking. Source packages have a commit directory; "
+                "GGUF packages have an artifact directory at their root.", "",
+                "From the restored snapshot directory, run `sha256sum -c /path/to/saved.sha256` "
+                "(macOS: `shasum -a 256 -c /path/to/saved.sha256`). Preserve the baseline "
+                "separately; hashes detect changes, not authenticity if both are replaced.", "",
+                "## Artifact profiles", ""]
+    for artifact in runtime["artifacts"]:
+        key = hashlib.sha256(artifact["id"].encode()).hexdigest()[:16]
+        directory = f"artifacts/{key}"
+        prefix = f"{PROVENANCE_DIR}/runtime/{directory}"
+        overview.append(f"- [{key}]({directory}/RUNNING.md): " + json.dumps(artifact["id"], ensure_ascii=False))
+        lines = ["# Artifact run profile", "", common,
+                 "## Artifact identity and assessment", "", "```json",
+                 json.dumps(artifact, indent=2, ensure_ascii=False), "```", ""]
+        kind = artifact["kind"]
+        if kind == "gguf" and artifact["files"]:
+            entry = sorted(artifact["files"])[0]
+            lines += ["## llama.cpp", "",
+                "Candidate runtime only: GGUF headers, tensor types, architecture, adapter "
+                "status and modality have not been inspected. All split shards must exist "
+                "under their original names in the same directory; pass shard 00001. "
+                "Do not concatenate shards with `cat`. A missing shard blocks loading.", "",
+                "Install Git, CMake, and a C/C++ toolchain in a separate workspace. "
+                "Obtain llama.cpp source from https://github.com/ggml-org/llama.cpp, "
+                "select and record a full commit known to support this model, then build "
+                "its CPU backend (review that commit's build instructions first):", "",
+                "```sh", 'git clone https://github.com/ggml-org/llama.cpp "$WORK/llama.cpp"',
+                'git -C "$WORK/llama.cpp" checkout --detach "$LLAMA_CPP_COMMIT"',
+                'cmake -S "$WORK/llama.cpp" -B "$WORK/llama.cpp/build" -DCMAKE_BUILD_TYPE=Release',
+                'cmake --build "$WORK/llama.cpp/build" --config Release -j 2',
+                'export LLAMA_BIN="$WORK/llama.cpp/build/bin"',
+                'MODEL_REL=' + shlex.quote(entry),
+                '"$LLAMA_BIN/llama-cli" -m "$MODEL_ROOT/$MODEL_REL" -c 2048 -n 64 -p "Hello"',
+                '"$LLAMA_BIN/llama-server" -m "$MODEL_ROOT/$MODEL_REL" -c 2048 --host 127.0.0.1 --port 8080',
+                "```", "",
+                "Set `WORK` to an absolute writable workspace and `LLAMA_CPP_COMMIT` to "
+                "a reviewed full commit before executing the setup commands. These are "
+                "completion-prompt examples, not a verified chat template. Stop the server "
+                "when finished. Keep it localhost-only unless separately secured.", "",
+                "For CUDA or Metal, follow that commit's backend build requirements. "
+                "Choose offloading settings explicitly; GPU support/VRAM is not inferred. "
+                "Multimodal models may need a matching projector and processor, sometimes "
+                "a `--mmproj` argument, and a modality-specific entrypoint. File pairing "
+                "is unresolved: do not guess from nearby projector filenames.", "",
+                "## Ollama", "",
+                "Install a reviewed Ollama release from https://ollama.com and start its "
+                "local service (`ollama serve` when not managed by the installed app). "
+                "Record `ollama --version`. Verify support for the exact GGUF architecture, "
+                "quantization and modality; Ollama cannot import every GGUF.", "",
+                "Create a working `Modelfile` from the adjacent `Modelfile.example`; "
+                "replace its placeholder with a quoted absolute path to the selected GGUF "
+                "in the restored snapshot. Do not edit the archived example. If split, "
+                "check this Ollama version's import support; if it requires one file, use "
+                "a compatible llama.cpp `llama-gguf-split --merge` on the first shard into "
+                "a separate working file, never into the archive.", "",
+                "```sh", 'ollama create archived-model -f "$WORK/Modelfile"',
+                'ollama run archived-model "Hello"', "```", "",
+                "Choose an unused local model name instead of overwriting an existing "
+                "`archived-model`. Import may copy model bytes into Ollama storage; budget "
+                "additional disk space. Review the embedded/archived chat template and "
+                "special tokens. Do not invent TEMPLATE, stop tokens, or SYSTEM content. "
+                "If this release does not recognize the correct template, obtain and "
+                "review it before chat use. Quantization, adapter, projector and context "
+                "support must be checked separately.", ""]
+            files[prefix + "/Modelfile.example"] = (
+                "# Suggested only; runtime compatibility and chat template unverified.\n"
+                "# Copy to a working directory; replace the placeholder with the selected local file.\n"
+                "# Selected snapshot-relative file (JSON-escaped): " + json.dumps(entry) + "\n"
+                'FROM "/REPLACE_WITH_ABSOLUTE_PATH/selected-model.gguf"\n')
+        else:
+            custom = any(d.get("purpose") == "custom_code" for d in artifact["dependencies"]) or any(
+                s["role"] == "custom_code" for s in artifact["supporting_files"])
+            multimodal = any("multimodal" in w.lower() for w in artifact["warnings"])
+            eligible = (kind == "source_checkpoint" and runtime.get("declared_task") == "text-generation"
+                        and runtime.get("declared_library") in {None, "transformers"}
+                        and not custom and not multimodal and not artifact["missing_files"]
+                        and bool(artifact.get("declared_architectures"))
+                        and bool(artifact["files"])
+                        and all(n.endswith(".safetensors") for n in artifact["files"])
+                        and any(s["role"] == "tokenizer" for s in artifact["supporting_files"]))
+            lines += ["## Source-runtime selection", "",
+                "Raw checkpoints cannot generally be passed directly to llama.cpp or "
+                "Ollama. Choose a runtime for the declared task/architecture, not merely "
+                "the `.safetensors` extension. Some source checkpoints need conversion "
+                "to GGUF; others are not supported by llama.cpp at all.", ""]
+            if eligible:
+                parent = Path(artifact.get("weight_index") or artifact["files"][0]).parent.as_posix()
+                lines += ["### Suggested Transformers text-generation example", "",
+                    "This profile is conditional on declared text-generation metadata, "
+                    "not a verified architecture mapping. Select compatible Python, PyTorch "
+                    "and Transformers versions from the model card/release documentation. "
+                    "Install in a virtual environment outside the snapshot; choose the "
+                    "correct PyTorch CPU/CUDA/Metal distribution. Additional tokenizer "
+                    "packages (for example SentencePiece) may be required. No dependency "
+                    "lock is supplied because no inference environment was tested. This "
+                    "example requires safetensors weights rather than falling back to "
+                    "pickle-based weight loading.", "",
+                    "```sh", 'python3 -m venv "$WORK/venv"',
+                    '"$WORK/venv/bin/python" -m pip install "torch==$TORCH_VERSION" "transformers==$TRANSFORMERS_VERSION"',
+                    "```", "",
+                    "Set reviewed version variables first. After installing dependencies, "
+                    "run the following Python example in that environment. Set MODEL_ROOT "
+                    "in the environment; all model loading uses local paths and disables "
+                    "remote code. This is CPU-only float32 and may need substantially more "
+                    "RAM than the archived precision; change dtype/device only after "
+                    "reviewing hardware/runtime support.", "", "```python",
+                    "import os", 'os.environ["HF_HUB_OFFLINE"] = "1"',
+                    'os.environ["TRANSFORMERS_OFFLINE"] = "1"',
+                    "from pathlib import Path", "import torch",
+                    "from transformers import AutoTokenizer, AutoModelForCausalLM",
+                    'model_dir = Path(os.environ["MODEL_ROOT"]) / ' + repr(parent),
+                    "tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)",
+                    "model = AutoModelForCausalLM.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False, use_safetensors=True, torch_dtype=torch.float32)",
+                    'inputs = tokenizer("Hello", return_tensors="pt")',
+                    "with torch.inference_mode():", "    output = model.generate(**inputs, max_new_tokens=64, do_sample=False)",
+                    "print(tokenizer.decode(output[0], skip_special_tokens=True))", "```", "",
+                    "This loads the directory's default checkpoint representation, not an "
+                    "explicit weight filename. If that directory contains competing formats "
+                    "or variants, prepare a reviewed working copy with only the chosen "
+                    "representation and its config/tokenizer. Never remove files from the "
+                    "sealed archive. This is plain completion; for instruction chat use "
+                    "the archived model's reviewed chat template, not an invented format.", ""]
+            else:
+                lines += ["**No generic runnable source example generated.** Task, architecture, "
+                    "support files, or dependency conditions require model-specific review.", "",
+                    "For adapters, supply the exact compatible archived base checkpoint and "
+                    "a matching adapter framework (often PEFT); do not load adapter weights "
+                    "as a standalone model. For GPTQ/AWQ or other quantized source formats, "
+                    "select a runtime and kernels supporting that exact quantization. "
+                    "Image/audio/multimodal checkpoints need their task-specific framework, "
+                    "pipeline/processor and components. Custom code requires manual review; "
+                    "these guides never enable `trust_remote_code`.", ""]
+            lines += ["### Optional conversion to GGUF", "",
+                "Verify converter support for the exact source architecture and released "
+                "precision. In a separate workspace, obtain a reviewed llama.cpp commit "
+                "and install its converter dependencies in an isolated environment. "
+                "Follow that commit's `convert_hf_to_gguf.py --help` and model-specific "
+                "instructions, producing an output outside the snapshot. Quantization "
+                "with `llama-quantize` is a separate step; do not assume a quantized source "
+                "can be safely re-quantized. Preserve converter commit, commands, software "
+                "locks, source snapshot identity, and calibration/imatrix inputs. Consult "
+                "recorded `archive-provenance/conversion.json` when present; it is "
+                "user-reported conversion provenance, not a tested inference environment.", ""]
+        lines += ["## Record a restore/inference test", "",
+            "Keep the report outside this immutable snapshot. Record the snapshot hash, "
+            "artifact ID/filenames, software release or full commit, package lock, "
+            "OS/architecture, accelerator/driver versions, RAM/VRAM, context, concurrency, "
+            "offload settings, command, template, peak memory, speed and outcome. "
+            "Test with network disabled after setup to expose missing external files. "
+            "A successful load is not proof of correct chat formatting or acceptable speed.", ""]
+        files[prefix + "/RUNNING.md"] = "\n".join(lines)
+    if not runtime["artifacts"]:
+        overview += ["No main artifact was recognized. This may be metadata-only, auxiliary-only, "
+                     "or an unsupported format. No runtime command can be inferred safely.", ""]
+    overview += ["", "## Required external components and provenance", "",
+                 "See each profile's dependencies and the manifest's relationships. "
+                 "Ancestry is not automatically required for inference. Conversion tools "
+                 "and calibration inputs are not automatically inference dependencies. "
+                 "Acquire missing base/code snapshots at exact compatible revisions; "
+                 "they are not bundled just because a reference is recorded.", ""]
+    files[f"{PROVENANCE_DIR}/runtime/RUNNING.md"] = "\n".join(overview)
+    return files
+
+
+def write_runtime_guides(root: Path, runtime: dict) -> None:
+    for name, content in runtime_guide_files(runtime).items():
+        path = root / name
+        if path.exists():
+            if path.is_symlink() or path.read_text(encoding="utf-8") != content:
+                raise SystemExit("ERROR: staged runtime guide differs; preserve or move aside staging before retrying")
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as output:
+            output.write(content)
 
 
 def publish_download(args: argparse.Namespace, paths: ArchivePaths, info: dict) -> None:
@@ -567,10 +994,22 @@ def publish_download(args: argparse.Namespace, paths: ArchivePaths, info: dict) 
             if not (pending / SNAPSHOT).exists():
                 download_model(args, staged, info)
                 assessment = assess_source(pending, info, names, request["base_snapshots"])
+                runtime = artifact_manifest(pending, names, info, request["base_snapshots"])
+                assessment["warnings"].extend(runtime["warnings"])
+                for artifact in runtime["artifacts"]:
+                    if artifact["missing_files"]:
+                        assessment["warnings"].append(f"Artifact {artifact['id']} is missing required files: {', '.join(artifact['missing_files'])}")
                 for warning in assessment["warnings"]:
                     print(f"NOTICE: {warning}")
                 if args.require_source_complete and assessment["warnings"]:
                     raise SystemExit("ERROR: source readiness checks failed; download remains staged")
+                runtime_path = pending / RUNTIME_MANIFEST
+                if runtime_path.exists():
+                    if read_json(runtime_path) != runtime:
+                        raise SystemExit("ERROR: staged runtime assessment differs; preserve or move aside staging before retrying")
+                else:
+                    write_json(runtime_path, runtime)
+                write_runtime_guides(pending, runtime)
                 seal_snapshot(pending, args, request=request, source_assessment=assessment)
             manifest = verify_snapshot(pending)
             if args.require_source_complete and manifest["source_assessment"]["warnings"]:
@@ -1127,6 +1566,9 @@ def record_conversion(args: argparse.Namespace, paths: ArchivePaths,
                 if sha256_file(pending / PROVENANCE_DIR / "source-snapshot.json") != recipe["source"]["snapshot_sha256"]:
                     raise SystemExit("ERROR: source manifest changed during import")
                 write_json(pending / PROVENANCE_DIR / "conversion.json", recipe)
+                runtime = artifact_manifest(pending, sorted(expected), {}, [], conversion=recipe)
+                write_json(pending / RUNTIME_MANIFEST, runtime)
+                write_runtime_guides(pending, runtime)
                 seal_snapshot(pending, args, request=request)
                 verify_snapshot(pending)
                 if paths.local_model.exists():
@@ -1149,6 +1591,14 @@ def summarize(paths: ArchivePaths, stages: set[str]) -> None:
         print(f"Conversion : {paths.local_model}")
     if "download" in stages or "conversion" in stages:
         print(f"Local checksum : {paths.local_checksum}")
+        runtime_path = paths.local_model / RUNTIME_MANIFEST
+        if runtime_path.is_file():
+            print(f"Artifact manifest : {runtime_path}")
+        guide_path = paths.local_model / PROVENANCE_DIR / "runtime/RUNNING.md"
+        if guide_path.is_file():
+            print(f"Run guides : {guide_path}")
+        if not runtime_path.is_file():
+            print("Artifact manifest : absent in this existing snapshot; immutable snapshots are not backfilled")
     if "sync" in stages or "checksum" in stages:
         print(f"Model    : {paths.nas_model}")
         print(f"Checksum : {paths.checksum}")

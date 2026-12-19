@@ -90,6 +90,70 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(archive.inventory(paths.local_model), before)
         self.assertEqual((self.paths(commit=self.commit).local_model / 'model.safetensors').read_bytes(), b'new weights')
 
+    def test_runtime_manifest_is_sealed_and_old_snapshots_are_not_backfilled(self):
+        paths = self.download()
+        runtime = paths.local_model / archive.RUNTIME_MANIFEST
+        self.assertTrue(runtime.is_file())
+        manifest = archive.verify_snapshot(paths.local_model)
+        self.assertIn(archive.RUNTIME_MANIFEST, manifest['files'])
+        # Construct a legacy fixture with its own valid baseline, then rerun.
+        runtime.unlink()
+        del manifest['files'][archive.RUNTIME_MANIFEST]
+        shutil.rmtree(paths.local_model / archive.PROVENANCE_DIR / 'runtime')
+        manifest['files'] = {n: h for n, h in manifest['files'].items()
+                             if not n.startswith(archive.PROVENANCE_DIR + '/runtime/')}
+        (paths.local_model / archive.SNAPSHOT).write_text(json.dumps(manifest))
+        paths.local_checksum.write_text(archive.checksum_text(archive.inventory(paths.local_model)))
+        before = archive.inventory(paths.local_model)
+        self.download()
+        self.assertFalse(runtime.exists())
+        self.assertFalse((paths.local_model / archive.PROVENANCE_DIR / 'runtime').exists())
+        self.assertEqual(archive.inventory(paths.local_model), before)
+
+    def test_interruption_after_runtime_assessment_resumes(self):
+        with patch.object(archive, 'seal_snapshot', side_effect=RuntimeError('interrupted')):
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                self.download()
+        paths = self.download()
+        self.assertIn(archive.RUNTIME_MANIFEST, archive.verify_snapshot(paths.local_model)['files'])
+
+    def test_runtime_guides_are_sealed_and_packaged_without_checkout(self):
+        self.files = {'model-Q4_K_M.gguf': b'gguf', 'README.md': b'card'}
+        self.run_cli('--download')
+        paths = self.paths(layout='gguf')
+        manifest = archive.verify_snapshot(paths.local_model)
+        guide_name = archive.PROVENANCE_DIR + '/runtime/RUNNING.md'
+        self.assertIn(guide_name, manifest['files'])
+        self.run_cli('--archive', '--revision', COMMIT, '--layout', 'gguf')
+        with tarfile.open(paths.local_archive) as tar:
+            guide = tar.extractfile('download/' + guide_name).read().decode()
+            self.assertIn('sha256sum -c', guide)
+            self.assertIn('Artifact profiles', guide)
+        profile = next((paths.local_model / archive.PROVENANCE_DIR / 'runtime/artifacts').glob('*/RUNNING.md'))
+        self.assertIn('ollama create', profile.read_text())
+        profile.write_text('changed')
+        with self.assertRaisesRegex(SystemExit, 'verification failed'):
+            archive.verify_snapshot(paths.local_model)
+
+    def test_missing_split_gguf_is_reported_in_published_manifest(self):
+        self.files = {'model-Q4_K_M-00001-of-00002.gguf': b'gguf', 'README.md': b'card'}
+        self.run_cli('--download')
+        paths = self.paths(layout='gguf')
+        manifest = archive.verify_snapshot(paths.local_model)
+        self.assertTrue(any('missing required files' in w for w in manifest['source_assessment']['warnings']))
+        runtime = archive.read_json(paths.local_model / archive.RUNTIME_MANIFEST)
+        self.assertEqual(runtime['artifacts'][0]['structural_status'], 'missing_files')
+
+    def test_card_ancestry_does_not_require_archiving_ancestor(self):
+        original = self.info
+        def ancestor(*unused):
+            return {**original(), 'cardData': {'base_model': 'owner/ancestor'}}
+        with patch.object(self, 'info', side_effect=ancestor):
+            paths = self.download('--require-source-complete')
+        self.assertEqual(archive.verify_snapshot(paths.local_model)['source_assessment']['warnings'], [])
+        runtime = archive.read_json(paths.local_model / archive.RUNTIME_MANIFEST)
+        self.assertEqual(runtime['relationships'][0]['relationship'], 'ancestry')
+
     def test_selection_changes_and_force_cannot_overwrite(self):
         paths = self.download()
         before = archive.inventory(paths.local_model)
@@ -328,6 +392,10 @@ class ArchiveTests(unittest.TestCase):
         paths = self.paths('--conversion-name', 'q4', layout='gguf')
         archive.verify_snapshot(paths.local_model)
         self.assertEqual(paths.local_model.relative_to(self.local).as_posix(), f'inference/gguf/owner/model/{COMMIT}/q4')
+        runtime = archive.read_json(paths.local_model / archive.RUNTIME_MANIFEST)
+        self.assertEqual(runtime['artifacts'][0]['kind'], 'gguf')
+        self.assertTrue((paths.local_model / archive.PROVENANCE_DIR / 'runtime/RUNNING.md').is_file())
+        self.assertEqual(runtime['relationships'][0]['relationship'], 'conversion_input')
         saved = archive.read_json(paths.local_model / archive.PROVENANCE_DIR / 'conversion.json')
         self.assertEqual(saved['source']['repository_commit'], COMMIT)
         self.assertEqual(saved['commands'], recipe['commands'])
