@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""Create immutable, hash-bound runtime companions without changing model snapshots."""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+
+def load_tool(name: str, filename: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).resolve().parent / filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    loader.exec_module(module)
+    return module
+
+
+archive = load_tool('companion_archiver', 'archive-hf-model')
+catalog = load_tool('companion_catalog', 'catalog-hf-models')
+COMPANION = 'companion.json'
+
+
+def safe_name(name) -> bool:
+    return (isinstance(name, str) and bool(name) and not name.startswith('/') and '\\' not in name
+            and all(p not in {'', '.', '..'} for p in name.split('/')))
+
+
+def snapshot_metadata(root: Path) -> tuple[dict, str]:
+    # Validate inventory paths before using them for metadata reads.
+    manifest = catalog.metadata(root / archive.SNAPSHOT)
+    if (manifest.get('schema_version') != 1 or not isinstance(manifest.get('files'), dict)
+            or not manifest['files'] or not isinstance(manifest.get('repository'), str)
+            or not re.fullmatch(r'[\w.-]+/[\w.-]+', manifest['repository'])
+            or any(p in {'.', '..'} for p in manifest['repository'].split('/'))
+            or not re.fullmatch(r'[0-9a-f]{40}', str(manifest.get('repository_commit', '')))
+            or manifest.get('layout') not in archive.MODEL_LAYOUTS):
+        raise ValueError('Invalid sealed snapshot metadata')
+    for name, digest in manifest['files'].items():
+        if not safe_name(name) or not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ValueError('Unsafe or invalid snapshot inventory')
+    if archive.SNAPSHOT in manifest['files']:
+        raise ValueError('Snapshot inventory must not include itself')
+    return manifest, archive.sha256_file(root / archive.SNAPSHOT)
+
+
+def baseline_status(storage: Path, snapshot: Path, manifest: dict, digest: str) -> dict:
+    relative = snapshot.relative_to(storage)
+    path = storage / 'metadata/checksums' / relative.parent / (relative.name + '.sha256')
+    if not path.exists():
+        return {'status': 'missing', 'note': 'Not recreated; no historical external baseline available'}
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > catalog.MAX_METADATA:
+        raise ValueError('Invalid external snapshot baseline')
+    hashes = {**manifest['files'], archive.SNAPSHOT: digest}
+    if path.read_text() != archive.checksum_text(hashes):
+        raise ValueError('External snapshot baseline differs from sealed inventory; refusing backfill')
+    return {'status': 'matches_sealed_inventory', 'sha256': archive.sha256_file(path)}
+
+
+def integrity_evidence(storage: Path, root: Path, manifest: dict, digest: str, report: Path | None) -> dict:
+    if report is None:
+        archive.verify_snapshot(root)
+        return {'status': 'verified_at_creation', 'checked_at': datetime.now(timezone.utc).isoformat(),
+                'note': 'Full current file hashes checked against sealed inventory'}
+    # A previous report is evidence, not a claim that bytes are unchanged now.
+    if report.is_symlink() or not report.is_file() or report.stat().st_size > 64 * 1024 * 1024:
+        raise ValueError('Expected regular verification JSONL report of at most 64 MiB')
+    matching = []
+    finished = False
+    for line in report.read_text().splitlines():
+        item = json.loads(line)
+        if item.get('event') == 'failed':
+            raise ValueError('Verification report contains a failed run')
+        if item.get('event') == 'finished':
+            finished = True
+        if item.get('event') == 'snapshot_complete' and item.get('snapshot') == root.relative_to(storage).as_posix():
+            matching.append(item)
+    if not finished or len(matching) != 1:
+        raise ValueError('Report must contain one matching snapshot result and a completed run')
+    item = matching[0]
+    if (item.get('snapshot_sha256') != digest or item.get('internal_integrity') != 'verified'
+            or item.get('errors') != [] or item.get('files') != len(manifest['files']) + 1
+            or not isinstance(item.get('time'), str)):
+        raise ValueError('Verification evidence does not match this snapshot or records a failure')
+    return {'status': 'historical_verification_report', 'checked_at': item['time'],
+            'report_sha256': archive.sha256_file(report),
+            'note': 'User-supplied prior full verification; not a current weight rehash or independent attestation'}
+
+
+def recover_metadata(root: Path, manifest: dict, check_hub: bool) -> tuple[dict, list[dict]]:
+    names = manifest['files']
+    card = {}
+    sources = []
+    for name in sorted(names):
+        if name.startswith('archive-provenance/download-') and name.endswith('.json'):
+            record = catalog.metadata(root / name)
+            if record.get('repository') != manifest['repository'] or record.get('repository_commit') != manifest['repository_commit']:
+                continue
+            fields = record.get('hub_metadata', {}).get('cardData') or {}
+            if not isinstance(fields, dict):
+                raise ValueError('Invalid archived structured card metadata')
+            if not fields and record.get('declared_base_model'):
+                fields = {'base_model': record['declared_base_model']}
+            card.update(fields)
+            sources.append({'source': name, 'fields': fields, 'sha256': names[name]})
+    fields = catalog.card_fields(catalog.card_text(root))
+    if fields:
+        sources.append({'source': 'archived_model_card_simple_frontmatter', 'fields': fields,
+                        'note': 'Bounded simple scalar/list parser; complex YAML is not interpreted'})
+        # Retain richer recorded metadata; archived frontmatter fills missing fields.
+        for key, value in fields.items():
+            if not card.get(key):
+                card[key] = value
+    upstream_names = None
+    if check_hub:
+        try:
+            from huggingface_hub import HfApi
+            import huggingface_hub
+        except ImportError as error:
+            raise ValueError('--check-hub requires huggingface_hub in this Python environment') from error
+        endpoint = os.environ.get('HF_ENDPOINT', 'https://huggingface.co').rstrip('/')
+        parsed = urlsplit(endpoint)
+        if (parsed.scheme not in {'https', 'http'} or not parsed.netloc or parsed.username or parsed.password
+                or parsed.query or parsed.fragment):
+            raise ValueError('HF_ENDPOINT must be HTTP(S) without credentials, query or fragment')
+        # Never let saved archive metadata select an endpoint or silently change servers.
+        for name in names:
+            if name.startswith('archive-provenance/download-') and name.endswith('.json'):
+                saved = catalog.metadata(root / name).get('source_url')
+                if saved and saved.rstrip('/') != endpoint + '/' + manifest['repository']:
+                    raise ValueError('Saved source endpoint differs from configured HF_ENDPOINT')
+        try:
+            value = HfApi(endpoint=endpoint).model_info(manifest['repository'],
+                revision=manifest['repository_commit'], expand=['sha', 'siblings', 'cardData'], timeout=30)
+        except Exception as error:
+            raise ValueError(archive.hub_error(error)) from error
+        info = archive.normalize_model_info(value)
+        if info['sha'] != manifest['repository_commit']:
+            raise ValueError('Hub metadata commit does not match archived revision')
+        sources.append({'source': 'pinned_hub_metadata', 'endpoint': endpoint,
+                        'huggingface_hub': huggingface_hub.__version__, 'metadata': info})
+        card.update(info['cardData'])
+        upstream_names = info['siblings']
+    selected = [n for n in names if not n.startswith(archive.PROVENANCE_DIR + '/') and not n.startswith('.cache/')]
+    info = {'sha': manifest['repository_commit'], 'cardData': card,
+            'siblings': upstream_names or [{'rfilename': n} for n in selected]}
+    return info, sources
+
+
+def test_records(paths: list[Path], runtime: dict, snapshot_sha256: str) -> list[dict]:
+    results = []
+    ids = {a['id'] for a in runtime['artifacts']}
+    for path in paths:
+        value = catalog.metadata(path)
+        required = {'snapshot_sha256', 'artifact_id', 'runtime', 'command', 'environment', 'outcome', 'tested_at'}
+        if (not required <= value.keys() or value['artifact_id'] not in ids
+                or value['snapshot_sha256'] != snapshot_sha256
+                or not isinstance(value['runtime'], dict) or not value['runtime'].get('name')
+                or not value['runtime'].get('version') or not isinstance(value['environment'], dict)
+                or not value['environment'] or not isinstance(value['command'], list) or not value['command']
+                or any(not isinstance(s, str) for s in value['command'])
+                or value['outcome'] not in {'passed', 'failed'} or not isinstance(value['tested_at'], str)):
+            raise ValueError('Test record needs a matching artifact_id and snapshot_sha256, runtime name/version, command array, environment, outcome passed/failed and tested_at')
+        results.append({'record': value, 'sha256': archive.sha256_file(path),
+                        'evidence': 'user_reported; not executed or independently attested by backfill'})
+    return results
+
+
+def verify_bundle(bundle: Path) -> dict:
+    if bundle.is_symlink() or not bundle.is_dir():
+        raise ValueError('Expected regular companion directory')
+    value = catalog.metadata(bundle / COMPANION)
+    if (value.get('schema_version') != 1 or value.get('kind') != 'model-runtime-companion'
+            or not re.fullmatch(r'[0-9a-f]{64}', str(value.get('snapshot_sha256', '')))
+            or not isinstance(value.get('files'), dict)):
+        raise ValueError('Invalid companion manifest')
+    if (bundle.parent.name != value['snapshot_sha256']
+            or not all(safe_name(n) and isinstance(h, str) and re.fullmatch(r'[0-9a-f]{64}', h)
+                       for n, h in value['files'].items())):
+        raise ValueError('Companion binding or inventory is invalid')
+    if archive.sha256_file(bundle / COMPANION) != bundle.name:
+        raise ValueError('Companion directory identity does not match manifest hash')
+    actual = archive.inventory(bundle)
+    if {n: h for n, h in actual.items() if n != COMPANION} != value['files']:
+        raise ValueError('Companion contents failed verification')
+    baseline = bundle.with_name(bundle.name + '.sha256')
+    if (baseline.is_symlink() or not baseline.is_file() or baseline.stat().st_size > catalog.MAX_METADATA
+            or baseline.read_text() != archive.checksum_text(actual)):
+        raise ValueError('Companion checksum sidecar failed verification')
+    return value
+
+
+def backfill(storage: Path, root: Path, report: Path | None = None, check_hub: bool = False,
+             records: list[Path] | None = None) -> Path:
+    root = root.expanduser()
+    if root.is_symlink():
+        raise ValueError('Snapshot directory must not be a symlink')
+    storage = storage.expanduser().resolve()
+    # The storage root itself may be an intentional symlink, as in the default XDG path.
+    root = root.absolute()
+    if root.is_relative_to(storage):
+        parts = root.relative_to(storage).parts
+        if any((storage / Path(*parts[:i])).is_symlink() for i in range(1, len(parts) + 1)):
+            raise ValueError('Snapshot path must not traverse symlink directories')
+    root = root.resolve()
+    relative = root.relative_to(storage)
+    if not any(relative.is_relative_to(prefix) for prefix in archive.MODEL_LAYOUTS.values()):
+        raise ValueError('Snapshot must be under source/huggingface or inference/gguf within archive root')
+    # Reject symlinks/special files before reading any publisher-controlled metadata.
+    actual_names = {p.relative_to(root).as_posix() for p in archive.iter_files(root)}
+    manifest, digest = snapshot_metadata(root)
+    if actual_names != set(manifest['files']) | {archive.SNAPSHOT}:
+        raise ValueError('Snapshot has missing or extra files')
+    baseline = baseline_status(storage, root, manifest, digest)
+    evidence = integrity_evidence(storage, root, manifest, digest, report)
+    # Rehash metadata even with historical weight evidence. Hashes stream large
+    # tokenizer JSON; actual JSON/card parsing remains bounded by the readers.
+    for name, expected in manifest['files'].items():
+        path = root / name
+        if path.suffix.lower() in {'.json', '.md', '.jinja', '.jinja2'}:
+            if archive.sha256_file(path) != expected:
+                raise ValueError('Snapshot metadata hash mismatch: ' + name)
+    info, sources = recover_metadata(root, manifest, check_hub)
+    selected = [n for n in manifest['files'] if not n.startswith(archive.PROVENANCE_DIR + '/')]
+    dependencies = manifest.get('request', {}).get('base_snapshots', [])
+    conversion_path = root / archive.PROVENANCE_DIR / 'conversion.json'
+    conversion = catalog.metadata(conversion_path) if conversion_path.relative_to(root).as_posix() in manifest['files'] else None
+    runtime = archive.artifact_manifest(root, selected, info, dependencies, conversion)
+    runtime['metadata_scope'] = 'pinned_hub_revision' if check_hub else 'archived_files_only; upstream omitted files may be unknown'
+    records = test_records(records or [], runtime, digest)
+    contents = {archive.RUNTIME_MANIFEST: json.dumps(runtime, indent=2, ensure_ascii=False) + '\n',
+                'metadata-recovery.json': json.dumps({'schema_version': 1, 'sources': sources, 'effective_metadata': info}, indent=2, ensure_ascii=False) + '\n'}
+    contents.update(archive.runtime_guide_files(runtime))
+    contents['RUNNING.md'] = (
+        '# Runtime companion for an unchanged archived snapshot\n\n'
+        'Snapshot repository: ' + json.dumps(manifest['repository']) + '\n\n'
+        'Snapshot commit: `' + manifest['repository_commit'] + '`\n\n'
+        'Snapshot manifest SHA-256: `' + digest + '`\n\n'
+        'Set `MODEL_ROOT` to the original/restored MODEL snapshot, **not this companion**. '
+        'These suggested guides do not establish runtime compatibility.\n\n'
+        '[Open the bundled run guides](archive-provenance/runtime/RUNNING.md). '
+        'Paths described as archived files refer to the original model snapshot; runtime.json '
+        'and generated run guides are supplied here instead. Keep both directories together.\n\n'
+        'Verify this bundle with its adjacent `.sha256` baseline from inside the bundle '
+        '(sha256sum -c or shasum -a 256 -c). This verifies companion bytes, not model weights. '
+        'The model snapshot external baseline remains separate. Read companion.json for '
+        'historical/current integrity evidence, missing baseline status and user-reported '
+        'inference test records. No tests were executed by backfill.\n')
+    for i, record in enumerate(records):
+        contents[f'test-records/{i:04d}.json'] = json.dumps(record, indent=2, ensure_ascii=False) + '\n'
+    value = {'schema_version': 1, 'kind': 'model-runtime-companion',
+             'repository': manifest['repository'], 'repository_commit': manifest['repository_commit'],
+             'snapshot_sha256': digest, 'snapshot_relative_path': relative.as_posix(),
+             'generator_version': archive.ARCHIVER_VERSION,
+             'integrity': evidence, 'external_baseline': baseline,
+             'inference': 'user_reported_records' if records else 'untested',
+             'test_records': [f'test-records/{i:04d}.json' for i in range(len(records))],
+             'files': {n: hashlib.sha256(s.encode()).hexdigest() for n, s in sorted(contents.items())}}
+    text = json.dumps(value, indent=2, ensure_ascii=False) + '\n'
+    bundle_id = hashlib.sha256(text.encode()).hexdigest()
+    parent = storage / 'metadata/companions' / digest
+    if any(p.is_symlink() for p in [storage / 'metadata', storage / 'metadata/companions', parent]):
+        raise ValueError('Companion storage directories must not be symlinks')
+    parent.mkdir(parents=True, exist_ok=True)
+    destination = parent / bundle_id
+    with archive.publication_lock(destination):
+        if destination.exists():
+            if verify_bundle(destination) != value:
+                raise ValueError('Existing companion differs')
+            return destination
+        with tempfile.TemporaryDirectory(prefix='.companion-', dir=parent) as work:
+            pending = Path(work) / bundle_id
+            pending.mkdir()
+            for name, content in {**contents, COMPANION: text}.items():
+                path = pending / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding='utf-8')
+            checksums = archive.checksum_text(archive.inventory(pending))
+            sidecar = destination.with_name(destination.name + '.sha256')
+            if sidecar.exists() or sidecar.is_symlink():
+                if sidecar.is_symlink() or sidecar.read_text() != checksums:
+                    raise ValueError('Existing companion baseline conflicts; refusing replacement')
+            else:
+                with sidecar.open('x') as output:
+                    output.write(checksums)
+            if archive.sha256_file(root / archive.SNAPSHOT) != digest:
+                raise ValueError('Source manifest changed during backfill')
+            pending.rename(destination)
+    verify_bundle(destination)
+    return destination
+
+
+def copy_bundle(storage: Path, bundle: Path, target: Path) -> Path:
+    """Copy a verified companion only after its unchanged model snapshot was copied.
+
+    Never replace a conflicting bundle or baseline, and never copy model weights.
+    """
+    storage, target = storage.resolve(), target.expanduser().resolve()
+    if not target.is_dir() or target.is_relative_to(storage) or storage.is_relative_to(target):
+        raise ValueError('Companion copy target must be an existing separate, non-overlapping storage root')
+    if not bundle.resolve().is_relative_to(storage / 'metadata/companions'):
+        raise ValueError('Source companion must be beneath archive-root/metadata/companions')
+    value = verify_bundle(bundle)
+    relative_snapshot = value.get('snapshot_relative_path')
+    if not safe_name(relative_snapshot):
+        raise ValueError('Unsafe companion snapshot path')
+    snapshot = target / relative_snapshot
+    if not snapshot.is_relative_to(target) or any(p.is_symlink() for p in [snapshot, *list(snapshot.parents)[:-1]]):
+        raise ValueError('Target snapshot must not traverse symlinks')
+    if (snapshot / archive.PROVENANCE_DIR).is_symlink():
+        raise ValueError('Target snapshot provenance must not be a symlink')
+    _, digest = snapshot_metadata(snapshot)
+    if digest != value['snapshot_sha256']:
+        raise ValueError('Target snapshot manifest differs; copy the correct model snapshot first')
+    destination = target / 'metadata/companions' / digest / bundle.name
+    if any(p.is_symlink() for p in (target / 'metadata', destination.parent.parent, destination.parent)):
+        raise ValueError('Companion copy path must not traverse symlinks')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    expected = archive.inventory(bundle)
+    with archive.publication_lock(destination):
+        if destination.exists():
+            if verify_bundle(destination) != value:
+                raise ValueError('Target companion conflicts; refusing replacement')
+            return destination
+        with tempfile.TemporaryDirectory(prefix='.copy-companion-', dir=destination.parent) as work:
+            pending = Path(work) / bundle.name
+            shutil.copytree(bundle, pending, symlinks=True)
+            if archive.inventory(pending) != expected or archive.inventory(bundle) != expected:
+                raise ValueError('Companion changed during copy')
+            sidecar = destination.with_name(destination.name + '.sha256')
+            text = archive.checksum_text(expected)
+            if sidecar.exists() or sidecar.is_symlink():
+                if sidecar.is_symlink() or sidecar.read_text() != text:
+                    raise ValueError('Target companion baseline conflicts; refusing replacement')
+            else:
+                with sidecar.open('x') as output:
+                    output.write(text)
+            pending.rename(destination)
+    verify_bundle(destination)
+    return destination
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Requires Python 3.9+; SDK only with --check-hub. Never edits snapshots, recreates model baselines, executes inference or copies model weights.')
+    parser.add_argument('snapshots', nargs='*', type=Path, help='Sealed snapshot directories to enrich.')
+    parser.add_argument('--archive-root', type=Path, default=Path(os.environ.get('HF_MODEL_DOWNLOAD_ROOT', archive.DEFAULT_LOCAL_ROOT)), help='Storage root containing organized snapshots and companion metadata; defaults to HF_MODEL_DOWNLOAD_ROOT or XDG data storage.')
+    parser.add_argument('--all', action='store_true', help='Process every sealed snapshot under this archive root.')
+    parser.add_argument('--verification-report', type=Path, help='Reuse a completed bound JSONL verification report as historical evidence instead of rehashing model weights; metadata is still checked now.')
+    parser.add_argument('--check-hub', action='store_true', help='Recover metadata online at the exact archived commit; no weights downloaded.')
+    parser.add_argument('--test-record', action='append', type=Path, default=[], help='Import a non-secret user-reported inference test JSON; repeatable, requires one selected snapshot.')
+    parser.add_argument('--verify-companion', type=Path, help='Verify an existing companion and its sidecar, not model weights; cannot combine with backfill options except --copy-to.')
+    parser.add_argument('--copy-to', type=Path, help='Also publish the companion beneath this existing separate storage root; the matching model snapshot must already exist there. No model weights are copied or verified by this option.')
+    args = parser.parse_args()
+    if args.verify_companion:
+        if args.snapshots or args.all or args.test_record or args.check_hub or args.verification_report:
+            parser.error('--verify-companion cannot be combined with backfill options')
+        bundle = args.verify_companion.expanduser()
+        verify_bundle(bundle)
+        if args.copy_to:
+            print('Copied companion: ' + str(copy_bundle(args.archive_root.expanduser(), bundle, args.copy_to)))
+        print('Verified companion bytes and checksum baseline (not model weights)')
+        return 0
+    if args.all == bool(args.snapshots):
+        parser.error('select snapshot directories or --all, not both')
+    storage = args.archive_root.expanduser().resolve()
+    roots = args.snapshots
+    if args.all:
+        roots = [p.parent.parent for prefix in archive.MODEL_LAYOUTS.values()
+                 for p in sorted((storage / prefix).glob('**/' + archive.SNAPSHOT))
+                 if not any(part.startswith('.') for part in p.relative_to(storage).parts)]
+        if not roots:
+            parser.error('no sealed snapshots found')
+    if args.test_record and len(roots) != 1:
+        parser.error('--test-record requires exactly one selected snapshot')
+    for root in roots:
+        result = backfill(storage, root, args.verification_report, args.check_hub, args.test_record)
+        print(f'Companion: {result}', flush=True)
+        if args.copy_to:
+            print('Copied companion: ' + str(copy_bundle(storage, result, args.copy_to)), flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as error:
+        print(f'ERROR: {error}', file=sys.stderr)
+        raise SystemExit(1)

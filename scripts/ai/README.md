@@ -297,8 +297,9 @@ assessment without executing the recorded recipe or testing the output.
 
 Existing sealed snapshots are reused unchanged, even if they have no `runtime.json`.
 Do not add one by hand: it would invalidate their inventory/baseline. Separate,
-hash-bound companion bundles for old snapshots and catalog runtime-status
-integration remain later phases.
+hash-bound companion bundles for old snapshots are supported by `model-backfill`
+below; catalog scans link embedded and companion guides without claiming inference
+compatibility.
 
 ## Bundled run guides
 
@@ -352,7 +353,146 @@ placeholders first. Install software online before an offline restore drill.
 Guide generation resumes idempotently in unfinished staging directories when the
 contents match; conflicts fail without replacing files. Already sealed snapshots
 are reused unchanged, including those with a runtime manifest but no guides.
-Do not retrofit files into them by hand; companion backfill is separate work.
+Do not retrofit files into them by hand; use the companion backfill workflow below.
+
+## Backfill existing snapshots without changing them
+
+`bin/model-backfill` (implementation: `scripts/ai/backfill-hf-model`) creates
+immutable, checksummed companion directories for existing sealed snapshots.
+It needs only Python 3.9+ offline; `--check-hub` additionally needs the SDK in that
+Python environment. Run these examples from the checkout root:
+
+```sh
+# By default, fully rehash this model before creating its companion.
+./bin/model-backfill --archive-root /storage/hf-model-archives \
+  /storage/hf-model-archives/source/huggingface/owner/model/FULL_COMMIT
+
+# Explicitly process all sealed snapshots in one storage root.
+./bin/model-backfill --archive-root /storage/hf-model-archives --all
+
+# Optional: query metadata at the exact archived commit, never current main.
+./bin/model-backfill --archive-root /storage/hf-model-archives \
+  --check-hub /storage/hf-model-archives/source/huggingface/owner/model/FULL_COMMIT
+```
+
+The root defaults to `HF_MODEL_DOWNLOAD_ROOT` or the archiver's XDG data default.
+There are no automatic model downloads, inference runs or NAS copies. Snapshot
+files and their external checksum baselines are never created, edited or replaced.
+A mismatching existing baseline stops backfill. A missing external baseline remains
+`missing`; matching embedded hashes cannot reconstruct its historical authenticity.
+
+Offline recovery uses matching archived download records and simple archived
+model-card frontmatter, recording source fields and hashes. Richer structured
+metadata takes precedence over simple card fields; complex YAML remains unknown.
+`--check-hub` explicitly fetches full card metadata and the file list at the sealed
+commit, records the SDK version and configured endpoint, and requires an exact
+commit match. Saved URLs never select the endpoint; mismatching endpoints fail.
+Authentication uses normal HF settings. Backfill does not rewrite original
+provenance or pretend it recovered the original download environment.
+
+Companions live outside all model snapshots:
+
+```text
+<root>/metadata/companions/<snapshot-manifest-sha256>/
+├── <companion-manifest-sha256>/
+│   ├── companion.json             # Binding, evidence, document hashes
+│   ├── RUNNING.md                 # Start here; MODEL_ROOT is the MODEL snapshot
+│   ├── metadata-recovery.json     # Field sources and effective metadata
+│   ├── archive-provenance/
+│   │   ├── runtime.json
+│   │   └── runtime/...            # Per-artifact suggested guides
+│   └── test-records/...           # Optional user-reported inference records
+└── <companion-manifest-sha256>.sha256
+```
+
+Each bundle is bound to the original `snapshot.json` SHA-256; its own manifest and
+adjacent checksum sidecar protect companion bytes. Creation stages files before
+publication. Existing bundles/baselines must match and are never overwritten.
+Different metadata, generator versions, or evidence produce another content-addressed
+bundle rather than replacing an earlier assessment. Full fresh verification includes
+a new check time and can therefore produce another bundle. Reusing identical
+historical evidence and metadata reuses the same bundle. Retain bundles according
+to your preservation policy; the tool does not remove older assessments.
+
+Open the companion's top-level `RUNNING.md`. `MODEL_ROOT` must point to the original
+or restored **model snapshot**, not the companion directory. Keep snapshot and
+companion together. A companion does not fill absent model files, license terms,
+projectors or dependencies, and its guides remain suggested/untested.
+
+### Reuse a previous full verification report
+
+Large archives can explicitly reuse a completed JSONL verification report instead
+of rehashing weights. Metadata is still hashed now. The report must contain one
+matching `snapshot_complete` result (relative snapshot path, snapshot manifest SHA,
+correct file count, `internal_integrity: verified`, empty errors, and UTC `time`)
+and an `event: finished` record, with no failure event:
+
+```sh
+./bin/model-backfill --archive-root /storage/hf-model-archives --all \
+  --verification-report /path/to/completed-verification.jsonl
+```
+
+This is recorded as **historical, user-supplied evidence**, not current weight
+verification or independent attestation. A report for a different manifest, incomplete
+run, mismatched inventory count, or failed check is rejected. Reports are not
+cryptographically authenticated. File sets, metadata hashes and existing external
+baseline consistency are checked again. Changed weights may require a fresh full
+verification; historical evidence cannot detect later corruption in unread weights.
+
+### Record an actual runtime test
+
+Inference is opt-in and manual. Test the intended restored artifact using its
+reviewed guide after installing a compatible runtime. Do not enable arbitrary
+remote code automatically. Save a **non-secret** JSON report outside the snapshot:
+
+```json
+{
+  "snapshot_sha256": "FULL_SNAPSHOT_MANIFEST_SHA256",
+  "artifact_id": "EXACT_ID_FROM_RUNTIME_JSON",
+  "runtime": {"name": "ACTUAL_RUNTIME", "version": "ACTUAL_VERSION_OR_COMMIT"},
+  "command": ["ACTUAL_EXECUTABLE", "ACTUAL_ARGUMENT"],
+  "environment": {"os": "ACTUAL_OS", "architecture": "ACTUAL_ARCH", "device": "ACTUAL_DEVICE"},
+  "outcome": "passed",
+  "tested_at": "ACTUAL_UTC_TIMESTAMP"
+}
+```
+
+Also record context, concurrency, quantization, template, accelerator drivers,
+offload settings, peak RAM/VRAM and speed when relevant. Import the record for one
+selected snapshot using repeatable `--test-record /path/to/test.json` along with
+its usual backfill options. The snapshot hash and artifact ID must match. Both
+passed and failed results are preserved as **user-reported**, never independently
+attested; importing a report does not run anything or change generated recipes to
+"tested". Test reports may contain sensitive paths/prompts; review before importing.
+
+### Verify and copy companions
+
+```sh
+./bin/model-backfill --verify-companion /storage/hf-model-archives/metadata/companions/SNAPSHOT_HASH/BUNDLE_HASH
+```
+
+This verifies companion bytes and their sidecar, not the original model weights.
+Standard `archive-hf-model --sync` and tar packaging operate on snapshots only;
+they **do not automatically carry external companions**. After copying and verifying
+the model snapshot separately, copy its companion to an existing separate storage
+root with the same relative layout:
+
+```sh
+./bin/model-backfill --archive-root /storage/hf-model-archives \
+  --verify-companion /storage/hf-model-archives/metadata/companions/SNAPSHOT_HASH/BUNDLE_HASH \
+  --copy-to /mounted/ai-models
+```
+
+`--copy-to` can also accompany backfill creation. It requires the matching snapshot
+manifest already at the destination, copies only companion documents and the sidecar,
+verifies their hashes and refuses conflicting existing data. This is **not model
+weight verification**: perform the ordinary snapshot/NAS verification separately.
+The target root must exist, be separate and non-overlapping; confirm that intended
+storage is mounted. No mounts, source deletion, pruning or retention changes occur.
+
+Rerun `model-catalog` after creation or copying; it links companions by snapshot
+hash, including relocated or mirrored copies. Preserve the entire companion bundle
+and its adjacent sidecar when making independent backups or tar packages of metadata.
 
 ## Verified NAS and independent copies
 
@@ -571,8 +711,18 @@ directories and nested directory symlinks are skipped; a symlink for the storage
 root itself is supported. Model cards/configs are read in bounded amounts;
 weights are only statted, and tar packages are never decompressed.
 
-This is a catalog, not checksum verification: sealed entries have a manifest,
-but the scan does not prove their bytes match. Missing/extra recorded files are
+Runtime sections link embedded guides and hash-bound external companions. They
+show candidate artifacts, missing files, unresolved runtime dependencies, recorded
+integrity evidence, external model-baseline status and user-reported inference
+records separately. All matching companion versions are shown; the catalog does
+not silently pick one as authoritative or turn a claimed test into certified support.
+Companion documents and their adjacent baselines are verified during the scan;
+malformed, missing or changed companion metadata aborts before replacing the catalog.
+
+This is a catalog, not model-weight checksum verification: sealed entries have a
+manifest, but the scan does not prove their model bytes match. Historical model
+verification evidence is labeled as such; verifying small companion documents is
+not a new model integrity check. Missing/extra recorded files are
 flagged. Model-card prose and metadata are publisher declarations, not independently
 verified capabilities or hardware requirements. Simple scalar/list card fields
 are supported without requiring a YAML library; complex YAML remains unknown.

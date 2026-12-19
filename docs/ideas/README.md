@@ -11,7 +11,7 @@ and add it to this index. Update existing ideas when planning continues.
 | Idea | Status | Last reviewed | Goal |
 | --- | --- | --- | --- |
 | [CDArchive optical preservation](cdarchive-plan.md) | ready | 2026-12-02 | Stages 1–3 implemented, including ddrescue ISO acquisition/resume. Next: Redumper raw imaging; real optical/NAS validation remains open. |
-| [Model archive runtime guides](model-archive-runtime-guides.md) | proposed | 2026-12-18 | Phases 1–3 implemented: Hub hardening, artifact/dependency manifests and bundled suggested run guides. Legacy companions/catalog integration remain proposed. |
+| [Model archive runtime guides](model-archive-runtime-guides.md) | implemented | 2026-12-18 | Phases 1–4 infrastructure implemented, including legacy companions/catalog integration. Live inference and NAS-transfer validation remain pending. |
 | [Automatic catalog refresh](automatic-catalog-refresh.md) | proposed | 2026-09-15 | Refresh the model catalog after successful archive operations. |
 | [Model storage capacity checks](model-storage-capacity-check.md) | proposed | 2026-09-15 | Estimate required disk space before writing model artifacts. |
 | [Move shell credentials into SOPS](sops-shell-secrets.md) | proposed | 2026-11-23 | Replace plaintext credentials in shell startup files with SOPS-encrypted, lazily loaded secrets. |

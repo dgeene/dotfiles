@@ -139,6 +139,73 @@ def sizes(root: Path, exclude_revisions: bool = False) -> dict[str, int]:
     return result
 
 
+def runtime_profile(path: Path, guide: Path, origin: str, evidence=None, baseline=None,
+                    records=None) -> dict:
+    value = metadata(path)
+    if (value.get('schema_version') != 1 or value.get('assessment') != 'structural_only'
+            or not isinstance(value.get('artifacts'), list) or not isinstance(value.get('warnings', []), list)
+            or any(not isinstance(a, dict) or not isinstance(a.get('id'), str)
+                   or not isinstance(a.get('warnings'), list) or not isinstance(a.get('missing_files'), list)
+                   or not isinstance(a.get('dependencies'), list) for a in value['artifacts'])):
+        raise ValueError(f'Invalid runtime artifact manifest: {path}')
+    return {'origin': origin, 'manifest': path, 'guide': guide if guide.is_file() else None,
+            'artifacts': value['artifacts'], 'warnings': value.get('warnings', []),
+            'integrity': evidence or {'status': 'not_checked_by_catalog'},
+            'baseline': baseline or {'status': 'not_checked_by_catalog'},
+            'test_records': records or []}
+
+
+def companion_profiles(storage: Path, snapshot_hash: str) -> list[dict]:
+    parent = storage / 'metadata/companions' / snapshot_hash
+    for directory in (storage / 'metadata', storage / 'metadata/companions', parent):
+        if directory.is_symlink():
+            raise ValueError(f'Symlinked companion metadata directory: {directory}')
+    if not parent.exists():
+        return []
+    result = []
+    for bundle in sorted(parent.iterdir()):
+        if bundle.name.startswith('.') or bundle.name.endswith('.sha256'):
+            continue
+        if bundle.is_symlink() or not bundle.is_dir() or not re.fullmatch(r'[0-9a-f]{64}', bundle.name):
+            raise ValueError(f'Invalid companion bundle directory: {bundle}')
+        value = metadata(bundle / 'companion.json')
+        if (value.get('schema_version') != 1 or value.get('kind') != 'model-runtime-companion'
+                or value.get('snapshot_sha256') != snapshot_hash
+                or not isinstance(value.get('files'), dict)
+                or hashlib.sha256((bundle / 'companion.json').read_bytes()).hexdigest() != bundle.name):
+            raise ValueError(f'Invalid companion binding: {bundle}')
+        actual = {}
+        for directory, dirs, names in walk(bundle, include_hidden=True):
+            if any((directory / n).is_symlink() for n in list(dirs) + names):
+                raise ValueError(f'Symlink in companion bundle: {bundle}')
+            # walk skips symlinked directories; detect those too.
+            if any(p.is_symlink() for p in directory.iterdir()):
+                raise ValueError(f'Symlink in companion bundle: {bundle}')
+            for name in names:
+                path = directory / name
+                relative = path.relative_to(bundle).as_posix()
+                if (path.suffix.lower() not in {'.json', '.md', '.example'} or not path.is_file()
+                        or path.stat().st_size > MAX_METADATA or '\\' in relative or '\n' in relative):
+                    raise ValueError(f'Invalid/oversized companion document: {path}')
+                actual[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        if {n: h for n, h in actual.items() if n != 'companion.json'} != value['files']:
+            raise ValueError(f'Companion file hashes differ: {bundle}')
+        sidecar = bundle.with_name(bundle.name + '.sha256')
+        expected = ''.join(f'{h}  ./{n}\n' for n, h in sorted(actual.items()))
+        if (sidecar.is_symlink() or not sidecar.is_file()
+                or sidecar.stat().st_size > MAX_METADATA or sidecar.read_text() != expected):
+            raise ValueError(f'Companion checksum baseline differs: {bundle}')
+        records = value.get('test_records', [])
+        if (not isinstance(records, list) or any(not isinstance(n, str) or n not in value['files']
+                or not n.startswith('test-records/') for n in records)):
+            raise ValueError(f'Invalid companion test record references: {bundle}')
+        profile = runtime_profile(bundle / 'archive-provenance/runtime.json', bundle / 'RUNNING.md',
+            'Verified companion documents (not current model integrity)', value.get('integrity'),
+            value.get('external_baseline'), [metadata(bundle / n) for n in records])
+        result.append(profile)
+    return result
+
+
 def summarize_model(root: Path, base: Path, label: str, kind: str) -> dict:
     if (root / 'archive-provenance').is_symlink():
         raise ValueError(f'Symlinked provenance directory: {root}')
@@ -223,6 +290,14 @@ def summarize_model(root: Path, base: Path, label: str, kind: str) -> dict:
     requested = tracked.get('requested_revision')
     saved_ref = requested if isinstance(requested, str) and requested and not re.fullmatch(r'[0-9a-fA-F]{7,40}', requested) else None
     fingerprint = hashlib.sha256((root / SNAPSHOT).read_bytes()).hexdigest() if sealed else str(root)
+    profiles = []
+    embedded_runtime = root / 'archive-provenance/runtime.json'
+    if embedded_runtime.exists():
+        profiles.append(runtime_profile(embedded_runtime, root / 'archive-provenance/runtime/RUNNING.md',
+                                        'Embedded metadata (model hashes not checked)'))
+    if sealed:
+        # base is STORAGE/source/huggingface or STORAGE/inference/gguf.
+        profiles.extend(companion_profiles(base.parent.parent, fingerprint))
     return {'key': (repository, manifest.get('repository_commit', ''), manifest.get('conversion_name') or '', fingerprint),
             'repository': repository, 'commit': manifest.get('repository_commit'),
             'artifact': manifest.get('conversion_name') or ('download' if kind == 'GGUF' else 'source'),
@@ -236,6 +311,7 @@ def summarize_model(root: Path, base: Path, label: str, kind: str) -> dict:
                 if source_manifest else None,
             'is_conversion': bool(manifest.get('conversion_name')),
             'warnings': warnings, 'locations': [{'label': label, 'path': root,
+                'runtime_profiles': profiles,
                 'bytes': sum(files.values()), 'files': len(files),
                 'weight_bytes': sum(files[n] for n in weight_names)}]}
 
@@ -524,6 +600,31 @@ def render(models: list[dict], packages: list[dict], roots: list[tuple[str, Path
         for loc in sorted(entry['locations'], key=lambda loc: (loc['label'], str(loc['path']))):
             lines.append(f'| {plain(loc["label"])} | {link(loc["path"], output)} | {loc["files"]} | '
                          f'{human_size(loc["bytes"])} | {human_size(loc["weight_bytes"])} |')
+        for loc in sorted(entry['locations'], key=lambda loc: (loc['label'], str(loc['path']))):
+            for profile in loc.get('runtime_profiles', []):
+                lines += ['', f'#### Runtime information — {plain(loc["label"])}', '',
+                          plain(profile['origin']), '',
+                          'Artifact manifest: ' + link(profile['manifest'], output), '',
+                          'Run guides: ' + (link(profile['guide'], output) if profile['guide'] else 'Not recorded'), '',
+                          'Model integrity evidence: ' + plain(profile['integrity']), '',
+                          'External model baseline: ' + plain(profile['baseline']), '',
+                          'Inference status: ' + ('User-reported records only; not independently attested'
+                              if profile['test_records'] else 'Untested; no inference record'), '',
+                          '| Artifact | Structural status | Missing files | Unresolved runtime dependencies |',
+                          '|---|---|---|---|']
+                for artifact in profile['artifacts']:
+                    unresolved = [d for d in artifact['dependencies'] if isinstance(d, dict)
+                                  and d.get('status') in {'unresolved', 'revision_unresolved', 'missing'}]
+                    lines.append(f'| {plain(artifact["id"])} | {plain(artifact.get("structural_status"))} | '
+                                 f'{plain(artifact["missing_files"])} | {plain(unresolved)} |')
+                lines.append('')
+                for artifact in profile['artifacts']:
+                    lines += ['- ' + plain(artifact['id']) + ': ' + plain(w) for w in artifact['warnings']]
+                lines += ['- ' + plain(w) for w in profile['warnings']]
+                for record in profile['test_records']:
+                    lines += ['', 'User-reported test: ' + plain(record)]
+        if not any(loc.get('runtime_profiles') for loc in entry['locations']):
+            lines += ['', 'Run guides: Not recorded. Inference status: Unknown/untested.']
         if entry['warnings']:
             lines += ['', 'Recorded readiness / scan notices:', '']
             lines += ['- ' + plain(warning) for warning in entry['warnings']]

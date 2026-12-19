@@ -22,7 +22,8 @@ copies, and separate GGUF conversions with reproducible recipe records using
 verification and restore guidance, with compression available via
 `--compression zstd` (default: uncompressed). The guide also explains how to assess
 GPU compatibility and inference memory requirements. Existing model directories
-are left in place.
+are left in place. Use `./bin/model-backfill --help` to add checksummed runtime-guide
+companions to sealed archives without changing their contents.
 
 Run `./bin/model-catalog` to update a Markdown catalog of local and NAS model
 downloads, or `./bin/model-catalog --local-only` to scan local storage only.

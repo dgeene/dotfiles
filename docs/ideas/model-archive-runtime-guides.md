@@ -1,6 +1,6 @@
 # Model archive runtime guides and Hub compatibility
 
-Status: proposed
+Status: implemented
 Last reviewed: 2026-12-18
 
 ## Goal
@@ -27,8 +27,9 @@ Distinguish integrity, dependency completeness, and tested inference compatibili
 
 User decisions: implement Hub integration hardening (phase 1), the artifact/dependency
 manifest (phase 2), and bundled run guides (phase 3); independently inspect existing
-archives for additive backfill. Preserve existing sealed bytes. Phase 4's companion
-bundle implementation and catalog integration remain proposed.
+archives for additive backfill. Phase 4 companion bundle implementation, additive
+backfill and catalog integration are authorized and implemented. Preserve existing
+sealed bytes; actual inference and NAS transfer remain separate operational steps.
 
 1. **Hub hardening — implemented:** use SDK metadata with explicit card serialization;
    preflight CLI capabilities; record tool versions and normalized card metadata;
@@ -41,13 +42,14 @@ bundle implementation and catalog integration remain proposed.
    version information, setup and local-path loading commands, and hardware caveats.
    Do not fabricate dependency locks or verified compatibility. llama.cpp generally
    needs supported GGUF artifacts, not arbitrary raw checkpoints.
-4. **Validation and existing archives:** create separate checksummed companion bundles
+4. **Validation and existing archives — implemented infrastructure:** create separate checksummed companion bundles
    bound to existing snapshot hashes, never alter sealed archives. Record portable
    runtime test evidence and add catalog guide links and readiness statuses.
 
 `archive-provenance/runtime.json` is implemented for new downloads and conversion
 imports. `runtime/RUNNING.md` and per-artifact profiles are implemented for new
-snapshots; companion bundles for legacy snapshots remain future work.
+snapshots. `bin/model-backfill` creates external hash-bound companion bundles for
+legacy snapshots and records optional user-reported inference evidence.
 
 ## Scope
 
@@ -55,8 +57,9 @@ Phase 1 changes downloads; phase 2 adds structural manifests before sealing new
 downloads/conversion imports. Phase 3 bundles inert documentation and conditional
 runtime examples, not tested compatibility or software packages. Offline verification,
 sync, and packaging remain
-SDK-free. No automatic inference, conversion, dependency downloads, deployment,
-NAS synchronization, or retroactive archive mutation.
+SDK-free. No automatic inference, conversion, dependency downloads or retroactive
+archive mutation. Explicit companion-only copies to existing separate storage roots
+are supported; original model transfer and verification remain independent.
 
 Implemented initial runtime scope: suggested GGUF Ollama/llama.cpp profiles and
 conditional safetensors Transformers text-generation examples. Other tasks are
@@ -101,8 +104,8 @@ as inference validation.
   binaries, and container images? Pins alone do not guarantee future availability.
 - Recommended publication policy: warnings by default, optional strict runtime-ready gate.
 - Recommended inference testing: opt-in only; archive creation must not execute model code.
-- Runtime manifest schema version 1 is implemented; companion bundle wrapping,
-  storage layout, and copying/catalog behavior still need design.
+- Runtime and companion manifest schema version 1 are implemented. Further software
+  artifact preservation and task-specific validation policy remain optional extensions.
 - Generated suggested profiles do not supply known-good runtime versions; tested
   compatibility/version matrices and task-specific extensions require model-specific review.
 
@@ -160,5 +163,48 @@ Phase 3 completed locally on 2026-12-18:
   review-only cases, resume, legacy reuse, conversion imports, tar preservation and
   hash tamper detection. `git diff --check` passed. No live inference compatibility test.
 
-Phase 4 is still proposed. An archived software version is not a promise that all
-future CLI/SDK releases or all model architectures are compatible.
+Phase 4 infrastructure completed locally on 2026-12-18 (remote UTC backfill date
+2026-12-19):
+
+- `scripts/ai/backfill-hf-model` / `bin/model-backfill` generate immutable external
+  companion bundles under `metadata/companions/<snapshot-hash>/<bundle-hash>` with
+  matching `.sha256` sidecars, recovered field provenance, structural manifests and
+  suggested run guides. Sealed model files and baselines stay untouched.
+- Full current hashing is the default. Explicit completed JSONL report reuse is labeled
+  historical/user-supplied, not current weight verification. Metadata and file sets are
+  checked now. Missing external baselines remain missing; mismatches are fatal.
+- Offline recovery uses archived card/download records; optional Hub recovery is pinned
+  to the exact archived commit and configured endpoint, without downloading weights.
+- Non-secret user-reported inference records bind to snapshot hash and artifact ID;
+  tests are never executed or independently attested by import. Copy-to verifies only
+  companion bytes, refuses conflicts, and requires the matching destination model manifest.
+- Catalog scans link embedded/companion guides, verify companion document hashes and
+  baselines, and display model integrity evidence, baseline status, missing files,
+  unresolved runtime requirements and inference records separately. No weight reads.
+- An isolated copy of the tools was used on external archive storage: prior full
+  verification completed for 15 snapshots, 14 with matching external baselines and
+  one missing baseline. Generated 15 companions with 76 artifact guides and refreshed
+  the local catalog. An identical rerun reused all 15 bundles, and original snapshot
+  manifest identities were checked unchanged.
+- No original model baselines were created/replaced, no inference was run and no NAS
+  transfer occurred. The host checkout/installed commands were not changed.
+
+Validation and remaining operational limits:
+
+- All 246 repository tests ran successfully (2 skipped); `git diff --check` passed.
+  The 21 new backfill tests cover recovery, pinned metadata, wrong/failed historical evidence,
+  metadata corruption, hash binding, tampering, symlinks, missing/conflicting baselines,
+  idempotence, user-reported evidence, copies, catalog integration and preserving a
+  previous catalog on invalid companions. See `tests/test_model_backfill.py`.
+- Real inference smoke tests on representative restored models remain **pending**;
+  every generated recipe is still suggested/untested. Select appropriate hardware
+  and supported runtime versions before testing; do not infer compatibility from
+  model/companion checksum success.
+- Model NAS synchronization and independent-copy verification remain **pending**.
+  Snapshot sync/tar operations do not automatically carry external companions;
+  explicitly preserve/copy the companion tree and its sidecars.
+- Historical verification reuse cannot detect subsequent corruption in unread weights.
+  Hashes are integrity checks, not signatures or independent authenticity evidence.
+
+An archived software version is not a promise that all future CLI/SDK releases or
+all model architectures are compatible.
