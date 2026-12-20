@@ -145,6 +145,8 @@ def runtime_profile(path: Path, guide: Path, origin: str, evidence=None, baselin
     if (value.get('schema_version') != 1 or value.get('assessment') != 'structural_only'
             or not isinstance(value.get('artifacts'), list) or not isinstance(value.get('warnings', []), list)
             or any(not isinstance(a, dict) or not isinstance(a.get('id'), str)
+                   or not isinstance(a.get('kind'), str) or not isinstance(a.get('files'), list)
+                   or any(not isinstance(n, str) for n in a['files'])
                    or not isinstance(a.get('warnings'), list) or not isinstance(a.get('missing_files'), list)
                    or not isinstance(a.get('dependencies'), list) for a in value['artifacts'])):
         raise ValueError(f'Invalid runtime artifact manifest: {path}')

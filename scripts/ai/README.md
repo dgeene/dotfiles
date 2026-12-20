@@ -824,6 +824,65 @@ Each catalog regeneration is a fresh report. A later offline scan omits upstream
 results instead of retaining stale statuses. Upstream checks do not refresh
 snapshots automatically; use the archiver to preserve a new revision separately.
 
+## Find candidates for your hardware
+
+`bin/model-fit` (implementation: `scripts/ai/select-archived-models`) produces a
+read-only hardware shortlist from embedded runtime manifests or verified companion
+metadata. Run it **where the archive is accessible**, passing the target machine's
+memory; the command need not run on the GPU machine. For example, on the archive
+host or against mounted storage:
+
+```sh
+# Example RTX 3070 8 GiB + 32 GiB system RAM; replace RAM with the actual total.
+./bin/model-fit --archive-root /storage/hf-model-archives \
+  --vram 8 --ram 32 --provider ollama
+
+# Inspect every quantization, including exclusions/review-only cases.
+./bin/model-fit --archive-root /storage/hf-model-archives \
+  --vram 8 --ram 32 --provider ollama --all-variants --show-all
+
+# Full artifact paths, guide links, assumptions, and evidence for automation.
+./bin/model-fit --archive-root /storage/hf-model-archives \
+  --vram 8 --ram 32 --provider ollama --json
+```
+
+Python 3.9+ only; no SDK, network calls, weight reads, GPU detection, runtime
+installation or writes. Root defaults match `HF_MODEL_DOWNLOAD_ROOT` and XDG data
+storage. All memory arguments are **GiB**. Supported runtime names are `ollama`,
+`llama.cpp`, `lmstudio`, `transformers`, and `vllm`; this is local-runtime screening,
+not a remote API provider lookup. Snapshots without runtime profiles are reported
+as unassessed; create companions with `model-backfill` first.
+
+Defaults reserve 1 GiB GPU memory and 4 GiB system RAM. The estimated loaded budget
+is `selected weight size × 1.1 + 1 GiB` for runtime/cache overhead. Change these
+assumptions with `--gpu-reserve`, `--ram-reserve`, `--weight-factor` and
+`--runtime-overhead`. **KV-cache size is not calculated from context or architecture**;
+longer context, concurrency, loading-time peaks, drivers, and model-specific buffers
+can exceed the allowance. System RAM conservatively budgets the full loaded weights
+even for GPU candidates. This is a screening heuristic, not a measured memory model.
+Apple unified memory is not modeled: do not count the same physical memory twice.
+
+Results distinguish GPU candidates, CPU/offload candidates, insufficient memory,
+incomplete artifacts, unresolved dependencies and runtime-review cases. Known
+PrismML/custom ternary quantizations or fork requirements are flagged rather than
+assumed supported in stock Ollama/llama.cpp. This is deliberately not a complete
+runtime compatibility database. Only an imported matching passed test record is
+labeled **user-reported**, with its runtime version; that does not establish support
+for a different machine or release. Missing or conflicting profiles remain uncertain.
+
+The default shortlist includes GGUF memory candidates for GGUF runtimes. Raw/source
+models for Transformers/vLLM are review-only (`--show-all`) because task, dtype,
+dequantization and kernel requirements are not established by disk size. Adapters
+and auxiliary/projector/draft files are not standalone model recommendations.
+Multimodal candidates are estimated for **text-only** use; projector/vision/audio
+memory and correct pairing need separate review.
+
+By default, choose the largest artifact at the best memory tier per repository,
+then show up to 10 rows; **file size is not a model-quality ranking**. Revisions can
+share a repository; inspect the JSON commit/artifact paths for exact selection.
+Use `--all-variants` to list them separately and `--limit 0` for unlimited output.
+You must still test architecture/quantization support in your actual runtime.
+
 ## Hardware requirements for inference
 
 An archived model needs both a compatible runtime/GPU and enough memory to run.

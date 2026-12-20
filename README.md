@@ -25,6 +25,9 @@ GPU compatibility and inference memory requirements. Existing model directories
 are left in place. Use `./bin/model-backfill --help` to add checksummed runtime-guide
 companions to sealed archives without changing their contents.
 
+Use `./bin/model-fit --vram 8 --ram 32 --provider ollama` where the archive is
+available to shortlist memory-fit candidates (not guaranteed runtime compatibility).
+
 Run `./bin/model-catalog` to update a Markdown catalog of local and NAS model
 downloads, or `./bin/model-catalog --local-only` to scan local storage only.
 Add `--check-upstream` to report newer Hugging Face commits and changed-file

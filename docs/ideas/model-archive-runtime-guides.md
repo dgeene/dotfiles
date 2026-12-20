@@ -206,5 +206,21 @@ Validation and remaining operational limits:
 - Historical verification reuse cannot detect subsequent corruption in unread weights.
   Hashes are integrity checks, not signatures or independent authenticity evidence.
 
+Hardware shortlist follow-up implemented:
+
+- `bin/model-fit` / `scripts/ai/select-archived-models` accept target VRAM, system
+  RAM and local runtime. Offline file-size screening reports GPU/CPU-offload
+  candidates, memory limits, missing dependencies and compatibility-review cases.
+- Reads embedded/companion artifact metadata and file sizes, never model weights.
+  Default largest-at-best-memory-tier selection is not a quality ranking.
+- Stock runtime screening flags known custom ternary/fork requirements; source
+  frameworks stay review-only because loaded precision/kernels are unverified.
+  Reserves, weight multiplier and runtime/cache budget are explicit, configurable
+  heuristics—not a context-derived KV-cache calculation or compatibility guarantee.
+- All 259 repository tests ran successfully (2 skipped), including 13 hardware-fit
+  tests. An isolated smoke test against external archive metadata produced a
+  shortlist without changing archive files or running inference; example hardware
+  inputs are not a record of measured target-machine capacity or compatibility.
+
 An archived software version is not a promise that all future CLI/SDK releases or
 all model architectures are compatible.

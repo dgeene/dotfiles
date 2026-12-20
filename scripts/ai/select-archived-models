@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Rank archived model artifacts by estimated memory fit and runtime evidence (offline)."""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+
+loader = importlib.machinery.SourceFileLoader('selector_catalog', str(Path(__file__).resolve().parent / 'catalog-hf-models'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+catalog = importlib.util.module_from_spec(spec)
+loader.exec_module(catalog)
+GIB = 1024 ** 3
+PROVIDERS = ('ollama', 'llama.cpp', 'lmstudio', 'transformers', 'vllm')
+
+
+def nonnegative(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError('must be a finite nonnegative number')
+    return number
+
+
+def rank_models(models: list[dict], *, provider: str, vram: float, ram: float,
+                gpu_reserve: float = 1, ram_reserve: float = 4,
+                runtime_overhead: float = 1, weight_factor: float = 1.1) -> list[dict]:
+    rows = {}
+    for model in models:
+        for loc in model['locations']:
+            root = loc['path']
+            text = catalog.card_text(root)
+            for profile in loc.get('runtime_profiles', []):
+                for artifact in profile['artifacts']:
+                    key = (*model['key'], artifact['id'])
+                    paths = [root / n for n in artifact['files']]
+                    # No weights are opened. Never allow metadata to escape a snapshot.
+                    safe = all(not p.is_symlink() and p.resolve().is_relative_to(root.resolve())
+                               and p.is_file() for p in paths)
+                    weights = sum(p.stat().st_size for p in paths) / GIB if safe else 0
+                    estimated = weights * weight_factor + runtime_overhead
+                    memory = ('gpu_candidate' if estimated <= max(0, vram - gpu_reserve)
+                              else 'cpu_offload_candidate' if provider in {'ollama', 'llama.cpp', 'lmstudio'}
+                              else 'insufficient_vram')
+                    # Conservatively budget the full loaded weights in system RAM too.
+                    if estimated > max(0, ram - ram_reserve):
+                        memory = 'insufficient_ram'
+                    elif vram == 0 and provider in {'ollama', 'llama.cpp', 'lmstudio', 'transformers'}:
+                        memory = 'cpu_candidate'
+                    kind = artifact['kind']
+                    gguf_runtime = provider in {'ollama', 'llama.cpp', 'lmstudio'}
+                    compatible_kind = (kind == 'gguf' if gguf_runtime else
+                                       kind in {'source_checkpoint', 'quantized_source_checkpoint'})
+                    status = memory
+                    reasons = []
+                    compatibility = 'unverified architecture/quantization/runtime version'
+                    if not paths or not safe or artifact['missing_files']:
+                        status = 'incomplete'
+                        reasons.append('missing/unsafe artifact files')
+                    elif not compatible_kind:
+                        status = 'different_runtime_required'
+                        reasons.append('artifact format is not the selected runtime profile')
+                    # Known nonstandard ternary encodings are not stock GGUF runtime support.
+                    custom_quant = any(re.search(r'(?:^|[-._])(?:PTQ1_0|PQ2_0)(?:[-._]|$)', p.name, re.I) for p in paths)
+                    custom_fork = bool(re.search(r'prismml|prism-ml', text, re.I) and re.search(r'fork|custom.+kernel', text, re.I))
+                    if compatible_kind and (custom_quant or custom_fork):
+                        status = 'custom_runtime_required'
+                        reasons.append('nonstandard quantization or model card specifies custom runtime kernels/fork')
+                    unresolved = [d for d in artifact['dependencies'] if isinstance(d, dict)
+                                  and d.get('status') in {'missing', 'unresolved', 'revision_unresolved'}]
+                    if compatible_kind and unresolved and status not in {'incomplete', 'custom_runtime_required'}:
+                        status = 'dependency_review'
+                        reasons.append('unresolved runtime dependencies')
+                    passed = []
+                    for entry in profile.get('test_records', []):
+                        record = entry.get('record', {})
+                        name = record.get('runtime', {}).get('name', '').lower()
+                        if (record.get('artifact_id') == artifact['id'] and record.get('outcome') == 'passed'
+                                and name == provider):
+                            passed.append(record.get('runtime', {}).get('version'))
+                    if passed:
+                        compatibility = 'user-reported pass: ' + ', '.join(str(v) for v in passed)
+                    if kind == 'quantized_source_checkpoint':
+                        reasons.append('source quantization kernels and loaded precision need review')
+                    if not gguf_runtime:
+                        reasons.append('source loading may expand precision; dtype, kernels, task and framework support need review')
+                        if status in {'gpu_candidate', 'cpu_candidate', 'cpu_offload_candidate'}:
+                            status = 'source_runtime_review'
+                    if paths and all(re.search(r'(?:^|[-._])(?:mtp|mmproj|projector|draft)(?:[-._]|$)', p.name, re.I) for p in paths):
+                        status = 'auxiliary_only'
+                        reasons.append('support/draft component, not a standalone main model')
+                    if any('multimodal' in str(w).lower() for w in artifact['warnings']):
+                        reasons.append('text-only estimate; projector/vision/audio components excluded')
+                    row = {'repository': model['repository'], 'commit': model['commit'],
+                           'artifact_id': artifact['id'], 'kind': kind, 'files': [str(p) for p in paths],
+                           'weights_gib': round(weights, 3), 'estimated_loaded_gib': round(estimated, 3),
+                           'memory_fit': memory, 'status': status, 'compatibility': compatibility,
+                           'notes': reasons, 'guide': str(profile['guide']) if profile.get('guide') else None}
+                    if key in rows:
+                        previous = rows[key]
+                        if any(previous[k] != row[k] for k in ('files', 'status', 'kind')):
+                            previous['status'] = 'metadata_review'
+                            previous['notes'] = sorted(set(previous['notes'] + reasons + ['runtime profiles disagree; inspect all assessments']))
+                        # Never promote an unknown/conflicting profile into confirmed support.
+                        if passed and previous['status'] != 'metadata_review':
+                            previous['compatibility'] = compatibility
+                    else:
+                        rows[key] = row
+    order = {name: i for i, name in enumerate(('gpu_candidate', 'cpu_candidate', 'cpu_offload_candidate',
+             'dependency_review', 'metadata_review', 'source_runtime_review', 'custom_runtime_required', 'insufficient_vram',
+             'insufficient_ram', 'different_runtime_required', 'incomplete'))}
+    return sorted(rows.values(), key=lambda r: (order.get(r['status'], 99), -r['weights_gib'],
+                                               r['repository'], r['artifact_id']))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Estimates are not measured VRAM or guaranteed runnable models. No weights read, Hub calls, installations or file writes.')
+    data = Path(os.environ.get('XDG_DATA_HOME', Path.home() / '.local/share'))
+    parser.add_argument('--archive-root', type=Path, default=Path(os.environ.get('HF_MODEL_DOWNLOAD_ROOT', data / 'hf-model-archives')))
+    parser.add_argument('--vram', required=True, type=nonnegative, help='Total GPU VRAM in GiB; 0 for CPU-only.')
+    parser.add_argument('--ram', required=True, type=nonnegative, help='Total system RAM in GiB.')
+    parser.add_argument('--provider', required=True, choices=PROVIDERS, help='Local inference runtime, not a remote API service.')
+    parser.add_argument('--gpu-reserve', type=nonnegative, default=1, help='GiB reserved for display/other GPU users (default: 1).')
+    parser.add_argument('--ram-reserve', type=nonnegative, default=4, help='GiB reserved for OS/other applications (default: 4).')
+    parser.add_argument('--runtime-overhead', type=nonnegative, default=1, help='Extra GiB budget for KV cache/runtime; NOT calculated from context (default: 1).')
+    parser.add_argument('--weight-factor', type=nonnegative, default=1.1, help='Weight-size multiplier; source runtimes may need substantially more (default: 1.1).')
+    parser.add_argument('--all-variants', action='store_true', help='Show every variant instead of one recommendation per repository.')
+    parser.add_argument('--show-all', action='store_true', help='Also show oversized, unsupported, incomplete and review-only artifacts.')
+    parser.add_argument('--limit', type=int, default=10, help='Maximum output rows; 0 means unlimited (default: 10).')
+    parser.add_argument('--json', action='store_true', help='Machine-readable results with full paths and evidence.')
+    args = parser.parse_args()
+    if args.limit < 0 or args.weight_factor < 1:
+        parser.error('--limit must be nonnegative and --weight-factor must be at least 1')
+    root = args.archive_root.expanduser().resolve()
+    models, _ = catalog.scan_root(root, 'Archive')
+    rows = rank_models(models, provider=args.provider, vram=args.vram, ram=args.ram,
+                       gpu_reserve=args.gpu_reserve, ram_reserve=args.ram_reserve,
+                       runtime_overhead=args.runtime_overhead, weight_factor=args.weight_factor)
+    visible = rows if args.show_all else [r for r in rows if r['status'] in {'gpu_candidate', 'cpu_candidate', 'cpu_offload_candidate'}]
+    if not args.all_variants:
+        chosen = {}
+        for row in visible:
+            chosen.setdefault(row['repository'], row)
+        visible = list(chosen.values())
+    if args.limit:
+        visible = visible[:args.limit]
+    unassessed = sum(not any(loc.get('runtime_profiles') for loc in m['locations']) for m in models)
+    summary = {'provider': args.provider, 'vram_gib': args.vram, 'ram_gib': args.ram,
+               'gpu_budget_gib': max(0, args.vram - args.gpu_reserve),
+               'ram_budget_gib': max(0, args.ram - args.ram_reserve),
+               'estimate_formula': 'weight bytes / 2^30 * weight_factor + runtime_overhead',
+               'weight_factor': args.weight_factor, 'runtime_overhead_gib': args.runtime_overhead,
+               'notice': 'Memory candidates, not guaranteed runnable. Architecture/runtime-version support unverified unless labeled user-reported. No inference performed.',
+               'unassessed_snapshots': unassessed, 'total_artifacts': len(rows), 'results': visible}
+    if args.json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(summary['notice'])
+        print(f'Provider: {args.provider}; GPU budget: {summary["gpu_budget_gib"]:g} GiB; RAM budget: {summary["ram_budget_gib"]:g} GiB')
+        for i, row in enumerate(visible, 1):
+            filename = Path(row['files'][0]).name if row['files'] else row['artifact_id']
+            print(f'{i}. {row["status"]}: {row["repository"]} / {filename}')
+            print(f'   weights {row["weights_gib"]:.2f} GiB; estimated {row["estimated_loaded_gib"]:.2f} GiB; {row["compatibility"]}')
+            if row['notes']:
+                print('   ' + '; '.join(row['notes']))
+        if not visible:
+            print('No candidates under these assumptions. Use --show-all to inspect exclusions.')
+        if unassessed:
+            print(f'{unassessed} snapshots lack runtime assessments; use model-backfill first.')
+        print('Default: largest candidate at best memory tier per repository, not a quality ranking. --all-variants for every quant; --show-all for exclusions; --json for paths/guides.')
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (OSError, ValueError) as error:
+        print(f'ERROR: {error}', file=sys.stderr)
+        raise SystemExit(1)
